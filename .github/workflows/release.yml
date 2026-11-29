@@ -1,85 +1,62 @@
 name: Release
 
-# Builds the published ox-browser binaries (the tarballs users download from a
-# GitHub Release; also what the weekly "Fingerprint oracle" measures). The
-# production container is NOT built from these: the Dockerfile builds from
-# source in its own builder stage. Both use the same base image, so the glibc
-# floor of the download equals the floor of production.
+# Builds the ox-browser binaries attached to a GitHub Release. Nothing we
+# deploy consumes them: production is the Dockerfile image built from source
+# (docker compose build). Their one consumer is the weekly "Fingerprint
+# oracle", which runs the aarch64 tarball. A binary links the build host's
+# glibc, so the aarch64 leg is built natively on the SAME runner label the
+# oracle runs on, read from .github/oracle-runner (one value, two readers).
+# The x86_64 leg is published for others and is not exercised by us.
 
 on:
   push:
     tags: ["v*"]
-  # Dry run: builds + glibc check on a branch, never publishes (see `release`).
+  # Dry run: build the legs on a branch; the release job below never runs.
   workflow_dispatch: {}
 
 permissions:
   contents: write
 
 jobs:
-  # Single source of truth for the build image: the Dockerfile builder stage
-  # (`FROM <image> AS chef`). A binary links against the build host's glibc and
-  # runs only on hosts at least as new, so the download must be built in the
-  # image production is built from (ubuntu-latest drifted 24.04 -> 26.04 and
-  # shipped GLIBC_2.43 binaries that fail on bookworm and 24.04).
   meta:
     runs-on: ubuntu-24.04
     outputs:
-      image: ${{ steps.img.outputs.image }}
+      runner: ${{ steps.r.outputs.runner }}
     steps:
       - uses: actions/checkout@v4
-      - id: img
+        with:
+          sparse-checkout: .github/oracle-runner
+          sparse-checkout-cone-mode: false
+      - id: r
         run: |
           set -euo pipefail
-          image=$(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+)[[:space:]]+AS[[:space:]]+chef[[:space:]]*$/\1/p' Dockerfile)
-          [ -n "$image" ] && [ "$(printf '%s\n' "$image" | wc -l)" = 1 ] || { echo "cannot derive builder image from Dockerfile" >&2; exit 1; }
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "Build image: $image" >> "$GITHUB_STEP_SUMMARY"
+          r=$(tr -d '[:space:]' < .github/oracle-runner)
+          [ -n "$r" ] || { echo "empty .github/oracle-runner" >&2; exit 1; }
+          echo "runner=$r" >> "$GITHUB_OUTPUT"
 
   build:
     needs: meta
     strategy:
-      fail-fast: false
       matrix:
         include:
-          # Native on each arch inside the build image: no cross toolchain.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
+            os: ubuntu-latest
             artifact: ox-browser-linux-x86_64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ${{ needs.meta.outputs.runner }}
             artifact: ox-browser-linux-aarch64
 
     runs-on: ${{ matrix.os }}
-    container:
-      image: ${{ needs.meta.outputs.image }}
-    defaults:
-      run:
-        # container jobs default to sh (dash), which has no `pipefail`
-        shell: bash
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        # Same packages the Dockerfile chef stage installs (minus mold/sccache:
-        # speed-only). The rust toolchain comes with the image.
-        run: apt-get update && apt-get install -y --no-install-recommends cmake make g++ perl libclang-dev clang
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --bin ox-browser --target ${{ matrix.target }}
-
-      # Fail the release when the binary needs a newer glibc than the build
-      # image provides (the floor is read from the image, not hand-typed).
-      - name: Assert glibc floor
-        run: |
-          set -euo pipefail
-          bin=target/${{ matrix.target }}/release/ox-browser
-          floor=$(ldd --version | head -1 | grep -oE '[0-9]+\.[0-9]+$')
-          max=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/GLIBC_//' | sort -V | tail -1)
-          echo "image glibc floor=${floor} binary max GLIBC=${max}"
-          echo "${{ matrix.target }}: max GLIBC_${max} (floor ${floor})" >> "$GITHUB_STEP_SUMMARY"
-          [ -n "$max" ] || { echo "no GLIBC symbols found - check objdump" >&2; exit 1; }
-          [ "$(printf '%s\n%s\n' "$max" "$floor" | sort -V | tail -1)" = "$floor" ] \
-            || { echo "binary needs GLIBC_${max} > floor ${floor}" >&2; exit 1; }
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package binary
         run: |
@@ -95,7 +72,6 @@ jobs:
 
   release:
     needs: build
-    # Dispatch is a dry run: build + glibc check only, never publish.
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

@@ -37,9 +37,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Runner label shared with release.yml's aarch64 build leg, so the released
+  # binary runs on the kind of host it was built on (glibc match).
+  meta:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      runner: ${{ steps.r.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/oracle-runner
+          sparse-checkout-cone-mode: false
+      - id: r
+        run: |
+          set -euo pipefail
+          r=$(tr -d '[:space:]' < .github/oracle-runner)
+          [ -n "$r" ] || { echo "empty .github/oracle-runner" >&2; exit 1; }
+          echo "runner=$r" >> "$GITHUB_OUTPUT"
+
   oracle:
     name: Live fingerprint oracle
-    runs-on: ubuntu-24.04-arm
+    needs: meta
+    runs-on: ${{ needs.meta.outputs.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
