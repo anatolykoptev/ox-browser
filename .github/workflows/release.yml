@@ -11,12 +11,17 @@ jobs:
   build:
     strategy:
       matrix:
+        # Pinned, NOT ubuntu-latest: a binary links against the build host's
+        # glibc and runs only on hosts at least as new. `ubuntu-latest` moved
+        # 24.04 -> 26.04 (glibc 2.39 -> 2.43) and v0.9.x tarballs stopped
+        # starting on 24.04 / bookworm ("GLIBC_2.43 not found"), which turned
+        # the weekly fingerprint oracle red. Keep the oldest supported floor.
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact: ox-browser-linux-x86_64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact: ox-browser-linux-aarch64
 
     runs-on: ${{ matrix.os }}
