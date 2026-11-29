@@ -38,6 +38,7 @@ jobs:
   build:
     needs: meta
     strategy:
+      fail-fast: false
       matrix:
         include:
           # Native on each arch inside the build image: no cross toolchain.
@@ -51,6 +52,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     container:
       image: ${{ needs.meta.outputs.image }}
+    defaults:
+      run:
+        # container jobs default to sh (dash), which has no `pipefail`
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
