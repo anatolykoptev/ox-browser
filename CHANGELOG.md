@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.7](https://github.com/anatolykoptev/ox-browser/compare/v0.9.6...v0.9.7) (2026-11-29)
+
+
+### Fixed
+
+* **ci:** build the aarch64 release leg on the oracle's runner label ([#240](https://github.com/anatolykoptev/ox-browser/issues/240)) ([36a4f2c](https://github.com/anatolykoptev/ox-browser/commit/36a4f2cf3109a0a62e6aef1fc69920c217ab5b69))
+* **release:** publish an aarch64 binary built on the oracle runner ([#242](https://github.com/anatolykoptev/ox-browser/issues/242)) ([a49e0e7](https://github.com/anatolykoptev/ox-browser/commit/a49e0e7156cfd61d588bab39ca584dd4e95f601f))
+
 ## [0.9.6](https://github.com/anatolykoptev/ox-browser/compare/v0.9.5...v0.9.6) (2026-11-25)
 
 
