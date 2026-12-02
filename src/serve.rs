@@ -482,6 +482,37 @@ mod tests {
         assert_eq!(mcp_status_with_host(&extra, "localhost").await, 200);
     }
 
+    /// The MCP transport caps the POST body at `MCP_MAX_REQUEST_BODY_BYTES`:
+    /// an authenticated request one byte over is refused with 413, one at the
+    /// cap is not (it fails JSON-RPC parsing instead, never 413).
+    ///
+    /// Falsification: drop `.with_max_request_body_bytes(..)` in
+    /// `build_mcp_router` (rmcp's own default is 4 MiB) and the over-cap row
+    /// is no longer 413 -> RED.
+    #[tokio::test]
+    async fn mcp_rejects_oversized_body() {
+        let a = app();
+        let post = |len: usize| {
+            let a = a.clone();
+            async move {
+                a.oneshot(
+                    axum::http::Request::post("/mcp")
+                        .header("host", "localhost")
+                        .header("x-internal-secret", "s")
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(axum::body::Body::from(vec![b'x'; len]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+            }
+        };
+        assert_eq!(post(ox_mcp::MCP_MAX_REQUEST_BODY_BYTES + 1).await, 413);
+        assert_ne!(post(ox_mcp::MCP_MAX_REQUEST_BODY_BYTES).await, 413);
+    }
     fn host_app(extra: &[&str]) -> axum::Router {
         let extra: Vec<String> = extra.iter().map(|h| (*h).to_owned()).collect();
         app_with_hosts(

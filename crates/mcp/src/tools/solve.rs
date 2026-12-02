@@ -58,7 +58,7 @@ impl OxMcpServer {
                 error: Some(e.to_string()),
             };
             let json = serde_json::to_string(&r).unwrap_or_default();
-            return Ok(CallToolResult::error(vec![Content::text(json)]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(json)]));
         }
         let ct_str = input.challenge_type.as_deref().unwrap_or("js_challenge");
         let challenge_type = match ct_str {
@@ -73,7 +73,7 @@ impl OxMcpServer {
                     error: Some("block challenges are not solvable".into()),
                 };
                 let json = serde_json::to_string(&r).unwrap_or_default();
-                return Ok(CallToolResult::error(vec![Content::text(json)]));
+                return Ok(CallToolResult::error(vec![ContentBlock::text(json)]));
             }
             _ => ChallengeType::JsChallenge,
         };
@@ -97,7 +97,7 @@ impl OxMcpServer {
                 error: None,
             };
             let json = serde_json::to_string(&r).unwrap_or_default();
-            return Ok(CallToolResult::success(vec![Content::text(json)]));
+            return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
         }
 
         // ox-browser#177 / SEC-CR-018: the provider relays the go-wowa
@@ -118,7 +118,7 @@ impl OxMcpServer {
                     error: None,
                 };
                 let json = serde_json::to_string(&r).unwrap_or_default();
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
             Err(e) => {
                 tracing::warn!(domain, error = %e, "solve failed");
@@ -129,7 +129,7 @@ impl OxMcpServer {
                     error: Some(e),
                 };
                 let json = serde_json::to_string(&r).unwrap_or_default();
-                Ok(CallToolResult::error(vec![Content::text(json)]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(json)]))
             }
         }
     }

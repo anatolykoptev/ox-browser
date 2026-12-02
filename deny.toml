@@ -11,14 +11,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [
     # fxhash — unmaintained; transitive dep via dom_query, no upgrade path yet
     "RUSTSEC-2025-0057",
-    # rand unsoundness with custom global logger — not applicable (we don't set a custom rand logger)
-    "RUSTSEC-2026-0097",
-    # rustls name constraints URI (x509) — transitive via wreq; update when wreq ships fix
-    "RUSTSEC-2026-0098",
-    # rustls name constraints wildcard — same as above
-    "RUSTSEC-2026-0099",
-    # rustls CRL parsing panic — same as above
-    "RUSTSEC-2026-0104",
 ]
 
 [licenses]

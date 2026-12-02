@@ -206,6 +206,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn put_and_get() {
         let cache = CookieCache::new(Duration::from_secs(60));
         cache.put("example.com", make_solution("UA/1.0"));
@@ -215,12 +216,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn miss_on_unknown_domain() {
         let cache = CookieCache::new(Duration::from_secs(60));
         assert!(cache.get("unknown.com").is_none());
     }
 
     #[test]
+    #[serial_test::serial]
     fn expired_entry_returns_none() {
         let cache = CookieCache::new(Duration::from_millis(0));
         cache.put("example.com", make_solution("UA/1.0"));
@@ -229,6 +232,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn evict_removes_expired() {
         let cache = CookieCache::new(Duration::from_millis(0));
         cache.put("a.com", make_solution("UA/1.0"));
@@ -240,6 +244,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn overwrite_domain() {
         let cache = CookieCache::new(Duration::from_secs(60));
         cache.put("example.com", make_solution("Old"));
@@ -249,6 +254,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn len_and_is_empty() {
         let cache = CookieCache::new(Duration::from_secs(60));
         assert!(cache.is_empty());
@@ -261,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn max_size_caps_entries_and_evicts_eldest() {
         let cache = CookieCache::with_max_size(Duration::from_secs(60), 3);
         cache.put("a.com", make_solution("UA/1"));
@@ -285,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn refresh_does_not_grow_cache_or_evict() {
         let cache = CookieCache::with_max_size(Duration::from_secs(60), 2);
         cache.put("a.com", make_solution("UA/1"));
@@ -298,6 +306,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn lru_bumps_seq_on_refresh() {
         // a.com inserted first (eldest). After refreshing it, b.com becomes
         // the eldest and should be the one evicted on overflow.
@@ -321,6 +330,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn put_publishes_gauge() {
         COOKIE_CACHE_ENTRIES.store(0, std::sync::atomic::Ordering::Relaxed);
         let cache = CookieCache::with_max_size(Duration::from_secs(60), 10);
@@ -334,6 +344,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn evict_expired_publishes_gauge() {
         COOKIE_CACHE_ENTRIES.store(0, std::sync::atomic::Ordering::Relaxed);
         let cache = CookieCache::with_max_size(Duration::from_millis(0), 10);
@@ -353,6 +364,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn spawn_eviction_task_drops_expired_after_ttl() {
         let cache = Arc::new(CookieCache::with_max_size(Duration::from_millis(0), 100));
         cache.put("a.com", make_solution("UA"));
