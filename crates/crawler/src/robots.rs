@@ -264,10 +264,13 @@ pub fn extract_sitemaps(robots_txt: &[u8]) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
             let line = line.trim();
-            if line.len() > 8 && line[..8].eq_ignore_ascii_case("sitemap:") {
-                Some(line[8..].trim().to_string())
-            } else {
-                None
+            // `get` is None when byte 8 is not a char boundary, so a multibyte
+            // line cannot panic (release builds use panic = "abort").
+            match (line.get(..8), line.get(8..)) {
+                (Some(prefix), Some(rest)) if prefix.eq_ignore_ascii_case("sitemap:") => {
+                    Some(rest.trim().to_string())
+                }
+                _ => None,
             }
         })
         .filter(|url| !url.is_empty())
@@ -280,6 +283,24 @@ mod tests {
     use std::thread;
 
     const UA: &str = "ox-crawler";
+
+    #[test]
+    fn sitemap_line_with_multibyte_text_at_the_prefix_boundary_does_not_panic() {
+        // Byte 8 falls inside the emoji (bytes 6..10): slicing at 8 panics.
+        let robots = "ааа😀 not a sitemap line\n\
+                      Sitemap: https://example.com/a.xml\n\
+                      SITEMAP:https://example.com/b.xml\n\
+                      Sitemap: ааа😀\n\
+                      Карта: https://example.com/ignored.xml\n";
+        assert_eq!(
+            extract_sitemaps(robots.as_bytes()),
+            vec![
+                "https://example.com/a.xml",
+                "https://example.com/b.xml",
+                "ааа😀"
+            ]
+        );
+    }
 
     #[test]
     fn allows_when_no_robots() {
