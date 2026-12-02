@@ -33,6 +33,39 @@ fn should_fallback(status: u16) -> bool {
     matches!(status, 401 | 403 | 429 | 503)
 }
 
+/// Whether the body is an HTML document, i.e. the only shape the thin-stub
+/// heuristic applies to. Content-Type decides when it is specific
+/// (`text/html`/`xhtml` → HTML; `text/csv`, `application/json`, `xml`, ... →
+/// not HTML). A missing or generic type (`text/plain`,
+/// `application/octet-stream`) falls back to a sniff of the first bytes for an
+/// HTML marker, so a stub served with a wrong type is still caught.
+fn is_html_like(headers: &wreq::header::HeaderMap, body: &str) -> bool {
+    let ct = headers
+        .get(wreq::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ct.contains("html") {
+        return true;
+    }
+    let generic =
+        ct.is_empty() || ct.starts_with("text/plain") || ct.starts_with("application/octet-stream");
+    if !generic {
+        return false;
+    }
+    sniff_html(body.as_bytes())
+}
+
+/// Look for an HTML marker in the first bytes (case-insensitive).
+fn sniff_html(body: &[u8]) -> bool {
+    const SNIFF_BYTES: usize = 2048;
+    let end = body.len().min(SNIFF_BYTES);
+    let head = body[..end].to_ascii_lowercase();
+    [&b"<html"[..], b"<body", b"<!doctype html", b"<head"]
+        .iter()
+        .any(|m| head.windows(m.len()).any(|w| w == *m))
+}
+
 #[async_trait]
 impl Handler for QualityCheckHandler {
     async fn handle(&self, req: Request) -> Result<HttpResponse> {
@@ -120,14 +153,11 @@ impl Handler for QualityCheckHandler {
 
         // 200 but low-quality content → likely anti-bot stub page.
         // Quick heuristic: large body (>5KB) with very little visible text.
-        // Skip for JSON responses — they have no HTML tags by design.
-        let first_non_ws = resp
-            .body
-            .as_bytes()
-            .iter()
-            .find(|b| !b.is_ascii_whitespace());
-        let is_json = matches!(first_non_ws, Some(b'{') | Some(b'['));
-        if resp.status == 200 && resp.body.len() > 5_000 && !is_json {
+        // Only meaningful for HTML: a CSV/plain-text/JSON/XML body has no
+        // tags, so its "visible text" is 0 by construction and would be
+        // misread as a stub (FRED `fredgraph.csv`, 301 KB → 502).
+        if resp.status == 200 && resp.body.len() > 5_000 && is_html_like(&resp.headers, &resp.body)
+        {
             let visible: usize = resp
                 .body
                 .split('<')
@@ -371,5 +401,55 @@ mod tests {
         let handler = chain(vec![quality_check_middleware()], base);
         let resp = handler.handle(test_req()).await.unwrap();
         assert_eq!(resp.status, 200);
+    }
+
+    /// FRED-shaped CSV: >5 KB, no markup, so "visible text" is 0 by
+    /// construction. Must pass through untouched.
+    /// **Mutation probe**: restore the unconditional visible-text gate (drop
+    /// `is_html_like`) and this fails with `CloudflareInferred(200, _)`.
+    #[tokio::test]
+    async fn passes_large_csv_response() {
+        let mut body = String::from("observation_date,DTB3\n");
+        for i in 0..12_000 {
+            body.push_str(&format!(
+                "19{:02}-01-{:02},{}.{:02}\n",
+                i % 100,
+                i % 28 + 1,
+                i % 9,
+                i % 100
+            ));
+        }
+        assert!(body.len() > 100_000);
+        let base: Arc<dyn Handler> = Arc::new(FixedHandler {
+            status: 200,
+            body: body.clone(),
+        });
+        let handler = chain(vec![quality_check_middleware()], base);
+        let resp = handler.handle(test_req()).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, body);
+    }
+
+    #[test]
+    fn is_html_like_decides_by_content_type_then_sniff() {
+        fn r(ct: Option<&str>, body: &str) -> bool {
+            let mut headers = HeaderMap::new();
+            if let Some(ct) = ct {
+                headers.insert("content-type", ct.parse().unwrap());
+            }
+            is_html_like(&headers, body)
+        }
+        let csv = "observation_date,DTB3\n1954-01-04,1.33\n";
+        assert!(!r(Some("text/csv"), csv));
+        assert!(!r(Some("application/json"), "{}"));
+        assert!(!r(Some("application/xml"), "<a/>"));
+        assert!(!r(None, csv));
+        assert!(!r(Some("text/plain"), csv));
+        assert!(!r(Some("application/octet-stream"), csv));
+        assert!(r(Some("text/html; charset=utf-8"), "x"));
+        assert!(r(Some("application/xhtml+xml"), "x"));
+        // wrong/generic type but an HTML body is still caught
+        assert!(r(None, "<!DOCTYPE html><html></html>"));
+        assert!(r(Some("text/plain"), "  <HTML><body></body>"));
     }
 }
