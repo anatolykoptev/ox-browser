@@ -16,6 +16,8 @@ pub struct DiscoveryResult {
     pub sitemaps_found: usize,
     pub urls_total: usize,
     pub urls_filtered: usize,
+    /// Why sitemap discovery was skipped ("timeout"); `None` when it ran.
+    pub skipped: Option<String>,
 }
 
 /// Discover and resolve sitemaps for the given seed URL.
@@ -75,6 +77,7 @@ pub async fn discover_and_resolve(
         sitemaps_found,
         urls_total,
         urls_filtered,
+        skipped: None,
     }
 }
 

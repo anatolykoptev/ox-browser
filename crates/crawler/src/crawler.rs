@@ -15,6 +15,7 @@ use crate::frontier::{EntrySource, Frontier};
 use crate::markdown::html_to_fit_markdown;
 use crate::result::CrawlResult;
 use crate::robots::RobotsCache;
+use crate::scope::CrawlScope;
 use crate::sitemap::SitemapEntry;
 use ox_http::metrics::{CRAWLER_DEDUP_ENTRIES, FRONTIER_DROPPED_TOTAL};
 
@@ -47,11 +48,7 @@ impl Crawler {
         let config = self.config.clone();
 
         // Discovery phase (runs before the BFS loop)
-        let discovery = if config.discovery == "sitemap" || config.discovery == "hybrid" {
-            crate::discovery::discover_and_resolve(&seed, &config, &http).await
-        } else {
-            crate::discovery::DiscoveryResult::default()
-        };
+        let discovery = discover(&seed, &config, &http).await;
 
         let discovery_entries = discovery.entries.clone();
         let follow_links = config.discovery != "sitemap";
@@ -94,6 +91,43 @@ impl Crawler {
     }
 }
 
+/// Reason recorded when hybrid discovery ran out of time.
+const DISCOVERY_SKIPPED_TIMEOUT: &str = "timeout";
+
+/// Run the discovery phase for the configured mode. Hybrid discovery is
+/// bounded by `config.discovery_timeout`: past it the crawl carries on from
+/// the seed by following links, and the result says discovery was skipped.
+/// `sitemap` mode has nothing to fall back on, so it waits for the sitemap
+/// (the caller's own deadline still applies).
+async fn discover(
+    seed: &str,
+    config: &CrawlConfig,
+    http: &Arc<HttpClient>,
+) -> crate::discovery::DiscoveryResult {
+    match config.discovery.as_str() {
+        "sitemap" => crate::discovery::discover_and_resolve(seed, config, http).await,
+        "hybrid" => match tokio::time::timeout(
+            config.discovery_timeout,
+            crate::discovery::discover_and_resolve(seed, config, http),
+        )
+        .await
+        {
+            Ok(discovery) => discovery,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = config.discovery_timeout.as_millis() as u64,
+                    "sitemap discovery timed out, crawling by links only"
+                );
+                crate::discovery::DiscoveryResult {
+                    skipped: Some(DISCOVERY_SKIPPED_TIMEOUT.into()),
+                    ..Default::default()
+                }
+            }
+        },
+        _ => crate::discovery::DiscoveryResult::default(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // crawl entry-point wiring independent config inputs
 async fn run_crawl(
     seed: String,
@@ -105,6 +139,14 @@ async fn run_crawl(
     output_dir: Option<String>,
 ) -> anyhow::Result<()> {
     let seed_url = Url::parse(&seed)?;
+    // Sitemap entries obey the same scope as discovered links: a sitemap may
+    // list pages of other hosts. Filtering here, before the seeding below,
+    // also lets a sitemap-only crawl whose entries are all out of scope fall
+    // back to the seed.
+    let discovery_entries: Vec<SitemapEntry> = discovery_entries
+        .into_iter()
+        .filter(|e| Url::parse(&e.url).is_ok_and(|u| in_crawl_scope(&config.scope, &seed_url, &u)))
+        .collect();
     let frontier_cap = config.max_pages * 10;
     let frontier = Arc::new(Mutex::new(Frontier::new(frontier_cap)));
     let dedup = Arc::new(Mutex::new(UrlDedup::with_capacity(frontier_cap)));
@@ -318,6 +360,12 @@ async fn ensure_robots_loaded(robots: &Mutex<RobotsCache>, host: &str) -> bool {
     true
 }
 
+/// Whether `candidate` may be crawled: an http(s) URL inside the crawl scope.
+/// The one decision for discovered links and sitemap entries alike.
+fn in_crawl_scope(scope: &CrawlScope, seed_url: &Url, candidate: &Url) -> bool {
+    matches!(candidate.scheme(), "http" | "https") && scope.is_allowed(seed_url, candidate)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_page(
     url_str: &str,
@@ -435,10 +483,7 @@ async fn process_page(
                 && let Some(normalized) = normalize_url(&resolved)
                 && let Ok(candidate) = Url::parse(&normalized)
             {
-                if candidate.scheme() != "http" && candidate.scheme() != "https" {
-                    continue;
-                }
-                if !config.scope.is_allowed(seed_url, &candidate) {
+                if !in_crawl_scope(&config.scope, seed_url, &candidate) {
                     continue;
                 }
                 if is_cycle(&normalized) {

@@ -65,6 +65,10 @@ struct CrawlToolResult {
     discovery: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sitemaps_found: Option<usize>,
+    /// Set when hybrid discovery was skipped (e.g. "timeout") and the crawl
+    /// ran on link-following alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_skipped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_dir: Option<String>,
     pages: Vec<PageSummary>,
@@ -105,6 +109,41 @@ impl From<CrawlResult> for PageSummary {
     }
 }
 
+/// Validate the tool input and build its crawl config. `bound` is the call's
+/// overall deadline; hybrid discovery gets at most half of it.
+fn crawl_config(input: &CrawlInput, bound: std::time::Duration) -> Result<CrawlConfig, McpError> {
+    let scope = match input.scope.as_deref() {
+        Some("same_host") => CrawlScope::SameHost,
+        Some("same_domain") | None => CrawlScope::SameDomain,
+        Some(other) => {
+            return Err(McpError::invalid_params(
+                format!("unknown scope: {other}"),
+                None,
+            ));
+        }
+    };
+    let config = CrawlConfig {
+        max_depth: input.max_depth,
+        max_pages: input.max_pages,
+        scope,
+        include_markdown: input.include_markdown.unwrap_or(true),
+        discovery: CrawlConfig::resolve_discovery(input.discovery.clone()),
+        discovery_timeout: CrawlConfig::discovery_timeout_for(bound),
+        sitemap_url: input.sitemap_url.clone(),
+        sitemap_filter: input.sitemap_filter.clone().unwrap_or_default(),
+        sitemap_since: input.sitemap_since.clone(),
+        save_to_file: input.save_to_file.unwrap_or(false),
+        ..Default::default()
+    };
+    match config.discovery.as_str() {
+        "bfs" | "sitemap" | "hybrid" => Ok(config),
+        other => Err(McpError::invalid_params(
+            format!("unknown discovery mode: {other}, expected bfs/sitemap/hybrid"),
+            None,
+        )),
+    }
+}
+
 impl OxMcpServer {
     pub(crate) async fn do_crawl(
         &self,
@@ -113,40 +152,10 @@ impl OxMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let start = Instant::now();
 
-        let scope = match input.scope.as_deref() {
-            Some("same_host") => CrawlScope::SameHost,
-            Some("same_domain") | None => CrawlScope::SameDomain,
-            Some(other) => {
-                return Err(McpError::invalid_params(
-                    format!("unknown scope: {other}"),
-                    None,
-                ));
-            }
-        };
-
-        let config = CrawlConfig {
-            max_depth: input.max_depth,
-            max_pages: input.max_pages,
-            scope,
-            include_markdown: input.include_markdown.unwrap_or(true),
-            discovery: CrawlConfig::resolve_discovery(input.discovery),
-            sitemap_url: input.sitemap_url,
-            sitemap_filter: input.sitemap_filter.unwrap_or_default(),
-            sitemap_since: input.sitemap_since,
-            save_to_file: input.save_to_file.unwrap_or(false),
-            ..Default::default()
-        };
-
-        match config.discovery.as_str() {
-            "bfs" | "sitemap" | "hybrid" => {}
-            other => {
-                return Err(McpError::invalid_params(
-                    format!("unknown discovery mode: {other}, expected bfs/sitemap/hybrid"),
-                    None,
-                ));
-            }
-        }
-
+        let config = crawl_config(
+            &input,
+            std::time::Duration::from_secs(ox_http::deadline::CRAWL_BOUND_SECS),
+        )?;
         let discovery_mode = config.discovery.clone();
         // ox-browser#177 / SEC-CR-018: `client_for` stamps the gate's
         // `ok_secret` decision — see do_fetch.
@@ -178,6 +187,7 @@ impl OxMcpServer {
             } else {
                 None
             },
+            discovery_skipped: discovery.skipped.clone(),
             output_dir,
             pages,
         };
@@ -185,5 +195,38 @@ impl OxMcpServer {
         let json =
             serde_json::to_string(&result).unwrap_or_else(|e| format!(r#"{{"error":"{}"}}"#, e));
         Ok(CallToolResult::success(vec![Content::text(json)]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+    fn input(json: &str) -> CrawlInput {
+        serde_json::from_str(json).expect("valid input")
+    }
+
+    #[test]
+    fn omitted_discovery_in_an_mcp_call_means_hybrid() {
+        let config =
+            crawl_config(&input(r#"{"url":"https://example.com"}"#), BOUND).expect("valid config");
+        assert_eq!(config.discovery, "hybrid");
+    }
+
+    #[test]
+    fn explicit_discovery_in_an_mcp_call_is_kept() {
+        for mode in ["bfs", "sitemap", "hybrid"] {
+            let json = format!(r#"{{"url":"https://example.com","discovery":"{mode}"}}"#);
+            let config = crawl_config(&input(&json), BOUND).expect("valid config");
+            assert_eq!(config.discovery, mode);
+        }
+    }
+
+    #[test]
+    fn unknown_discovery_in_an_mcp_call_is_rejected() {
+        let json = r#"{"url":"https://example.com","discovery":"nope"}"#;
+        assert!(crawl_config(&input(json), BOUND).is_err());
     }
 }
