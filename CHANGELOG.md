@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.10.0](https://github.com/anatolykoptev/ox-browser/compare/v0.9.8...v0.10.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** close all Dependabot alerts, rmcp 3.x, direct deps to latest stable ([#251](https://github.com/anatolykoptev/ox-browser/issues/251))
+
+* **deps:** close all Dependabot alerts, rmcp 3.x, direct deps to latest stable ([#251](https://github.com/anatolykoptev/ox-browser/issues/251)) ([a996ce9](https://github.com/anatolykoptev/ox-browser/commit/a996ce92dc4c6b5e8ca62c8ed7148f5c3e1a2f93))
+
+
+### Added
+
+* **tls:** serve public pages with a bad certificate instead of refusing them ([#253](https://github.com/anatolykoptev/ox-browser/issues/253)) ([b285bf6](https://github.com/anatolykoptev/ox-browser/commit/b285bf6487ed4a1774ee8103527f7707632d0cad))
+
+
+### Fixed
+
+* **http:** skip low-quality-200 stub gate for non-HTML bodies ([#254](https://github.com/anatolykoptev/ox-browser/issues/254)) ([ee06251](https://github.com/anatolykoptev/ox-browser/commit/ee06251f7ed65c08eaccf0b8b0ad8b81f83933db))
+
 ## [0.9.8](https://github.com/anatolykoptev/ox-browser/compare/v0.9.7...v0.9.8) (2026-12-02)
 
 
