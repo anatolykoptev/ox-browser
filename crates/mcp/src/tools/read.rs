@@ -39,6 +39,13 @@ pub struct ReadInput {
     /// the MCP transport buffers and can log whole requests.
     #[serde(default)]
     pub html: Option<serde_json::Value>,
+    /// Set true to refuse a page whose TLS certificate fails verification
+    /// (unknown or removed root, expired, hostname mismatch, self-signed).
+    /// Default false: such a public page is still read over one unverified
+    /// retry and the result carries `tls_verified: false` plus
+    /// `tls_unverified_reason`.
+    #[serde(default)]
+    pub tls_strict: bool,
 }
 
 fn default_format() -> String {
@@ -53,6 +60,7 @@ impl From<ReadInput> for ReadParams {
             max_length: i.max_length,
             timeout: i.timeout,
             html: None,
+            tls_strict: i.tls_strict,
         }
     }
 }

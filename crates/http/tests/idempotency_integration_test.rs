@@ -97,6 +97,7 @@ impl Handler for InferredChallengeHandler {
             url: req.url,
             headers: cf_headers("nginx", None),
             body: r#"{"error":"forbidden","detail":"token revoked"}"#.into(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -132,6 +133,7 @@ async fn post_behind_inferred_challenge_processed_once() {
         body: Some(br#"{"amount":100}"#.to_vec()),
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -182,6 +184,7 @@ impl Handler for InferredThenOkHandler {
                 url: req.url,
                 headers: cf_headers("nginx", None),
                 body: "forbidden".into(),
+                tls_unverified_reason: None,
             });
         }
         Ok(HttpResponse {
@@ -189,6 +192,7 @@ impl Handler for InferredThenOkHandler {
             url: req.url.clone(),
             headers: HeaderMap::new(),
             body: format!("ok-cookie:{}", req.header("cookie").unwrap_or("none")),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -221,6 +225,7 @@ async fn get_behind_inferred_challenge_is_solved_and_resent() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -256,6 +261,7 @@ impl Handler for GenuineCfThenOkHandler {
                 url: req.url,
                 headers: cf_headers("cloudflare", Some("abc-LAX")),
                 body: r#"<script src="/cdn-cgi/challenge-platform/x.js"></script>"#.into(),
+                tls_unverified_reason: None,
             });
         }
         Ok(HttpResponse {
@@ -263,6 +269,7 @@ impl Handler for GenuineCfThenOkHandler {
             url: req.url.clone(),
             headers: HeaderMap::new(),
             body: format!("ok-cookie:{}", req.header("cookie").unwrap_or("none")),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -295,6 +302,7 @@ async fn post_behind_genuine_cf_is_solved_and_resent() {
         body: Some(b"payload".to_vec()),
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -335,6 +343,7 @@ impl Handler for InferredHandler {
             url: req.url,
             headers: cf_headers("nginx", None),
             body: "forbidden".into(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -368,6 +377,7 @@ async fn residential_proxy_does_not_resend_post_behind_inferred() {
         body: Some(b"{}".to_vec()),
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -400,6 +410,7 @@ impl Handler for ServerErrorHandler {
             url: req.url,
             headers: HeaderMap::new(),
             body: r#"{"error":"internal","trace":"abc-123"}"#.into(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -432,6 +443,7 @@ async fn post_on_500_through_full_chain_returns_body() {
         body: Some(b"{}".to_vec()),
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
 
     let resp = handler.handle(req).await.unwrap();

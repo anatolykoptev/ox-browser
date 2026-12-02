@@ -52,10 +52,25 @@ pub struct FetchRequest {
     /// via a serde alias but is not the canonical name.
     #[serde(default, alias = "timeout_secs")]
     pub timeout: Option<u64>,
+    /// `true` disables the public-read TLS fallback for this call. By default
+    /// a credential-free GET/HEAD whose server certificate fails verification
+    /// (unknown or removed root, expired, hostname mismatch, self-signed) is
+    /// retried ONCE without verification and the response carries
+    /// `tls_verified: false` plus `tls_unverified_reason`. Requests with a
+    /// body, a non-read method, a Cookie/Authorization header, or any caller
+    /// header outside a small public set (accept*, user-agent, referer,
+    /// cache-control, range, if-*) are always strict.
+    #[serde(default)]
+    pub tls_strict: bool,
 }
 
 #[derive(Serialize)]
 pub struct FetchResponse {
+    /// `tls_verified: false` + `tls_unverified_reason` when the public-read TLS
+    /// fallback served this over an unverified connection; absent otherwise.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ox_http::TlsUnverified>,
+
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: String,
@@ -101,7 +116,14 @@ async fn fetch_inner(
     // decision carried by `auth` — a CF solve on behalf of an authenticated
     // caller relays the go-wowa secret, an anonymous/bearer caller's never
     // does. `client_for` is the only stamp site (SEC-CR-018).
-    let http = state.client_for(auth);
+    // Public-read TLS fallback is an explicit opt-in on the stamped client; a
+    // caller header that could be a credential keeps the call strict.
+    let http = state.client_for(auth).with_tls_fallback(
+        !req.tls_strict
+            && ox_http::tls_fallback::caller_headers_are_public(
+                req.headers.keys().map(String::as_str),
+            ),
+    );
 
     // Resolve method: default to POST when a body is supplied (curl --data
     // convention), GET otherwise. Existing callers with no method and no
@@ -132,6 +154,7 @@ async fn fetch_inner(
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 error: Some("body is not allowed with method GET".into()),
                 quality: None,
+                tls: None,
             }),
         );
     }
@@ -212,6 +235,7 @@ async fn fetch_inner(
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 error: Some(refusal.message()),
                 quality: None,
+                tls: None,
             }),
         );
     }
@@ -232,6 +256,7 @@ async fn fetch_inner(
             (
                 StatusCode::OK,
                 Json(FetchResponse {
+                    tls: resp.tls_unverified(),
                     status: resp.status,
                     headers,
                     body: resp.body,
@@ -258,6 +283,7 @@ async fn fetch_inner(
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 error: Some(e.to_string()),
                 quality: None,
+                tls: None,
             }),
         ),
         // The per-call bound fired — distinct from an upstream failure
@@ -278,6 +304,7 @@ async fn fetch_inner(
                     phase.as_str()
                 )),
                 quality: None,
+                tls: None,
             }),
         ),
     }
@@ -307,6 +334,7 @@ mod tests {
                 url: req.url,
                 headers: Default::default(),
                 body: r#"{"error":"internal","trace":"abc-123"}"#.into(),
+                tls_unverified_reason: None,
             })
         }
     }
@@ -475,6 +503,7 @@ mod tests {
             content_type: None,
             headers: std::collections::HashMap::new(),
             timeout: None,
+            tls_strict: false,
         };
         let (status, _, json) =
             fetch(State(state), InboundAuth::from_marker(None), Json(req)).await;
@@ -499,6 +528,7 @@ mod tests {
             content_type: None,
             headers: std::collections::HashMap::new(),
             timeout: Some(120),
+            tls_strict: false,
         };
         let (status, _, json) =
             fetch(State(state), InboundAuth::from_marker(None), Json(req)).await;
@@ -537,6 +567,7 @@ mod tests {
             content_type: None,
             headers: std::collections::HashMap::new(),
             timeout: Some(2),
+            tls_strict: false,
         };
 
         let (first, _, _) = fetch(
@@ -584,6 +615,7 @@ mod tests {
             content_type: None,
             headers: std::collections::HashMap::new(),
             timeout: None,
+            tls_strict: false,
         };
         let (status, _, json) =
             fetch(State(state), InboundAuth::from_marker(None), Json(req)).await;
@@ -611,6 +643,7 @@ mod tests {
             content_type: None,
             headers: std::collections::HashMap::new(),
             timeout: None,
+            tls_strict: false,
         };
         let (status, _, json) =
             fetch(State(state), InboundAuth::from_marker(None), Json(req)).await;
@@ -634,6 +667,7 @@ mod tests {
                     url: req.url,
                     headers: Default::default(),
                     body: LOGIN.into(),
+                    tls_unverified_reason: None,
                 })
             }
         }
@@ -653,6 +687,7 @@ mod tests {
             content_type: None,
             headers: std::collections::HashMap::new(),
             timeout: None,
+            tls_strict: false,
         };
         let (status, _, json) =
             fetch(State(state), InboundAuth::from_marker(None), Json(req)).await;
@@ -747,6 +782,7 @@ mod tests {
             elapsed_ms: 150,
             error: None,
             quality: None,
+            tls: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["status"], 200);
@@ -766,6 +802,7 @@ mod tests {
             elapsed_ms: 300,
             error: None,
             quality: None,
+            tls: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["cf_detected"], true);

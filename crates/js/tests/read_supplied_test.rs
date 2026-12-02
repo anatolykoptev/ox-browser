@@ -29,6 +29,7 @@ impl Handler for Origin {
             url: req.url,
             headers: Default::default(),
             body: FIXTURE.into(),
+            tls_unverified_reason: None,
         })
     }
 }

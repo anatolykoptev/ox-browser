@@ -27,6 +27,7 @@ impl Handler for CfThenOkHandler {
             url: req.url,
             headers: HeaderMap::new(),
             body: cookie,
+            tls_unverified_reason: None,
         })
     }
 }
@@ -43,6 +44,7 @@ impl Handler for EchoHandler {
             url: req.url,
             headers: HeaderMap::new(),
             body: cookie,
+            tls_unverified_reason: None,
         })
     }
 }
@@ -111,6 +113,7 @@ async fn solves_js_challenge_and_retries() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -160,6 +163,7 @@ async fn post_solve_rechallenge_is_counted() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(
@@ -204,6 +208,7 @@ async fn uses_cached_cookies() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let resp = handler.handle(req).await.unwrap();
     assert!(resp.body.contains("cf_clearance=cached-tok"));
@@ -237,6 +242,7 @@ async fn block_not_solvable() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(matches!(
@@ -262,6 +268,7 @@ async fn passes_through_normal_requests() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -337,6 +344,7 @@ async fn negcache_short_circuits_after_repeated_failures() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
 
     // Fire the same URL 6×. Without the guard, the provider would be hit 6×.
@@ -394,6 +402,7 @@ async fn returns_body_from_solver_directly() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -430,6 +439,7 @@ async fn stale_cached_solution_is_evicted_and_resolved() {
                 url: req.url,
                 headers: HeaderMap::new(),
                 body: cookie,
+                tls_unverified_reason: None,
             })
         }
     }
@@ -465,6 +475,7 @@ async fn stale_cached_solution_is_evicted_and_resolved() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -624,6 +635,7 @@ async fn negcache_blocked_domain_fails_before_first_send() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(
@@ -655,6 +667,7 @@ async fn inferred_challenge_on_post_returns_original_response() {
                     url: req.url,
                     headers: HeaderMap::new(),
                     body: "origin says no".into(),
+                    tls_unverified_reason: None,
                 }),
             ))
         }
@@ -679,6 +692,7 @@ async fn inferred_challenge_on_post_returns_original_response() {
         body: Some(b"data".to_vec()),
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 403);
@@ -759,6 +773,7 @@ async fn stale_eviction_survives_solve_failure() {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(
@@ -801,6 +816,7 @@ async fn resend_transient_retry_does_not_reenter_solver() {
                     url: req.url,
                     headers: HeaderMap::new(),
                     body: "ok".into(),
+                    tls_unverified_reason: None,
                 }),
             }
         }
@@ -884,6 +900,7 @@ async fn body_from_solver_not_served_for_post() {
         body: Some(b"payload".to_vec()),
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -948,6 +965,7 @@ async fn solver_sees_request_authenticated_flag() {
             body: None,
             proxy: None,
             authenticated,
+            tls_fallback: false,
         };
         let _ = handler.handle(req).await;
         assert_eq!(
@@ -1024,6 +1042,7 @@ async fn anonymous_solve_failures_do_not_block_authenticated() {
         body: None,
         proxy: None,
         authenticated,
+        tls_fallback: false,
     };
 
     // Three anonymous failures trip the anonymous cohort's cooldown.

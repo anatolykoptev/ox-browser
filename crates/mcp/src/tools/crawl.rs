@@ -47,6 +47,11 @@ pub struct CrawlInput {
     /// Save page markdown to files. Default: false.
     #[serde(default)]
     pub save_to_file: Option<bool>,
+    /// Set true to refuse pages whose TLS certificate fails verification.
+    /// Default false: such a public page is retried once without verification
+    /// and its entry carries `tls_verified: false` plus `tls_unverified_reason`.
+    #[serde(default)]
+    pub tls_strict: bool,
 }
 
 fn default_max_depth() -> u32 {
@@ -76,6 +81,9 @@ struct CrawlToolResult {
 
 #[derive(Serialize)]
 struct PageSummary {
+    /// `tls_verified: false` + reason when fetched over an unverified connection.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    tls: Option<ox_http::TlsUnverified>,
     url: String,
     status: u16,
     depth: u32,
@@ -95,6 +103,7 @@ struct PageSummary {
 impl From<CrawlResult> for PageSummary {
     fn from(r: CrawlResult) -> Self {
         Self {
+            tls: r.tls,
             url: r.url,
             status: r.status,
             depth: r.depth,
@@ -159,7 +168,8 @@ impl OxMcpServer {
         let discovery_mode = config.discovery.clone();
         // ox-browser#177 / SEC-CR-018: `client_for` stamps the gate's
         // `ok_secret` decision — see do_fetch.
-        let http = Arc::new(self.client_for(auth));
+        // Crawl is a public read: opt in to the TLS fallback unless `tls_strict`.
+        let http = Arc::new(self.client_for(auth).with_tls_fallback(!input.tls_strict));
         let crawler = Crawler::new(http, config);
         let (mut rx, discovery, output_dir) = crawler.crawl(&input.url).await;
 

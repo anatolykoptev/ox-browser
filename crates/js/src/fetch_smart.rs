@@ -298,6 +298,7 @@ mod tests {
                     url: req.url,
                     headers: Default::default(),
                     body: "ok".into(),
+                    tls_unverified_reason: None,
                 })
             }
         }

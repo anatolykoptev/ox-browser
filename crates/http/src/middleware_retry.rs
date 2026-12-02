@@ -142,6 +142,7 @@ mod tests {
                 url: req.url,
                 headers: HeaderMap::new(),
                 body: String::new(),
+                tls_unverified_reason: None,
             })
         }
     }
@@ -176,6 +177,7 @@ mod tests {
                         url: req.url,
                         headers: HeaderMap::new(),
                         body: "cf-body".to_owned(),
+                        tls_unverified_reason: None,
                     }),
                 ))
             }
@@ -194,6 +196,7 @@ mod tests {
             body: Some("payload".into()),
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 403, "original response status passes through");
@@ -221,6 +224,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -244,6 +248,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -267,6 +272,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let result = handler.handle(req).await;
@@ -291,6 +297,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -314,6 +321,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -347,6 +355,7 @@ mod tests {
             body: Some(b"{}".to_vec()),
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -379,6 +388,7 @@ mod tests {
             body: Some(b"{}".to_vec()),
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -405,6 +415,7 @@ mod tests {
                     url: req.url,
                     headers: HeaderMap::new(),
                     body: r#"{"error":"internal","detail":"db connection lost"}"#.into(),
+                    tls_unverified_reason: None,
                 })
             }
         }
@@ -420,6 +431,7 @@ mod tests {
             body: Some(b"{}".to_vec()),
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 500);
@@ -448,6 +460,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -476,6 +489,7 @@ mod tests {
             body: Some(b"{}".to_vec()),
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -500,6 +514,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
 
         let resp = handler.handle(req).await.unwrap();

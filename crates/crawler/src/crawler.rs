@@ -531,6 +531,7 @@ async fn process_page(
                 sitemap_lastmod: None,
                 sitemap_priority: None,
                 file_path: None,
+                tls: None,
             });
         }
     }
@@ -553,9 +554,12 @@ async fn process_page(
                 sitemap_lastmod: None,
                 sitemap_priority: None,
                 file_path: None,
+                tls: None,
             });
         }
     };
+
+    let tls = resp.tls_unverified();
 
     // Content dedup
     {
@@ -575,6 +579,7 @@ async fn process_page(
                 sitemap_lastmod: None,
                 sitemap_priority: None,
                 file_path: None,
+                tls: None,
             });
         }
     }
@@ -689,6 +694,7 @@ async fn process_page(
         },
         sitemap_priority: None,
         file_path,
+        tls,
     })
 }
 

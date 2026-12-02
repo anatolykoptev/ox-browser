@@ -66,6 +66,7 @@ impl Handler for Fixed {
             url: req.url,
             headers,
             body: self.body.clone(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -91,6 +92,7 @@ impl Handler for StubThenContent {
                 url: req.url,
                 headers: HeaderMap::new(),
                 body: "<html><body>real article</body></html>".into(),
+                tls_unverified_reason: None,
             });
         }
         let (status, headers, body) = fixture(&self.fixture);
@@ -99,6 +101,7 @@ impl Handler for StubThenContent {
             url: req.url,
             headers,
             body,
+            tls_unverified_reason: None,
         })
     }
 }
@@ -138,6 +141,7 @@ fn get(url: &str) -> Request {
         body: None,
         proxy: None,
         authenticated: false,
+        tls_fallback: false,
     }
 }
 
@@ -231,6 +235,7 @@ async fn ordinary_200_passes_through_without_solver() {
                 url: req.url,
                 headers: HeaderMap::new(),
                 body: format!("<html><body>{}</body></html>", "word ".repeat(200)),
+                tls_unverified_reason: None,
             })
         }
     }

@@ -379,6 +379,7 @@ pub async fn assess_response_blocking(
                 url: shared.url.clone(),
                 headers: shared.headers.clone(),
                 body: shared.body.clone(),
+                tls_unverified_reason: None,
             },
             quality,
         ),

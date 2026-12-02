@@ -168,6 +168,7 @@ mod tests {
                 url: req.url,
                 headers: HeaderMap::new(),
                 body: self.body.clone(),
+                tls_unverified_reason: None,
             })
         }
     }
@@ -180,6 +181,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         }
     }
 
@@ -250,6 +252,7 @@ mod tests {
                     url: req.url,
                     headers,
                     body: r#"<script src="/cdn-cgi/challenge-platform/x.js"></script>"#.into(),
+                    tls_unverified_reason: None,
                 })
             }
         }
@@ -301,6 +304,7 @@ mod tests {
                     url: req.url,
                     headers,
                     body: r#"<script src="/cdn-cgi/challenge-platform/x.js"></script>"#.into(),
+                    tls_unverified_reason: None,
                 })
             }
         }

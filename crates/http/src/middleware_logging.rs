@@ -74,6 +74,7 @@ mod tests {
                 url: req.url,
                 headers: HeaderMap::new(),
                 body: String::new(),
+                tls_unverified_reason: None,
             })
         }
     }
@@ -89,6 +90,7 @@ mod tests {
             body: Some(b"hello".to_vec()),
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 201);
@@ -115,6 +117,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
         let result = handler.handle(req).await;
         assert!(result.is_err());

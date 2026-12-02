@@ -50,6 +50,11 @@ pub struct CrawlRequest {
     /// deadline-wrapped once produced (issue #147).
     #[serde(default, alias = "timeout_secs")]
     pub timeout: Option<u64>,
+    /// `true` refuses pages whose TLS certificate fails verification. Default
+    /// `false`: such a public page is retried once without verification and its
+    /// result carries `tls_verified: false` plus `tls_unverified_reason`.
+    #[serde(default)]
+    pub tls_strict: bool,
 }
 
 fn default_max_depth() -> u32 {
@@ -126,7 +131,8 @@ pub async fn crawl(
     let discovery_mode = config.discovery.clone();
     // ox-browser#177 / SEC-CR-018: `client_for` stamps the gate's
     // `ok_secret` decision — see `fetch`.
-    let http = Arc::new(state.client_for(auth));
+    // Crawl is a public read: opt in to the TLS fallback unless `tls_strict`.
+    let http = Arc::new(state.client_for(auth).with_tls_fallback(!req.tls_strict));
     let crawler = Crawler::new(http, config);
     // The SSE stream leaves this handler before the crawl finishes, so only
     // the discovery await can be request-bounded here (issue #147).

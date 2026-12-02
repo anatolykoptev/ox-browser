@@ -5,6 +5,10 @@ use serde::Serialize;
 /// Result for a single crawled page.
 #[derive(Debug, Clone, Serialize)]
 pub struct CrawlResult {
+    /// `tls_verified: false` + `tls_unverified_reason` when the page was served
+    /// over an unverified connection by the public-read TLS fallback.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ox_http::TlsUnverified>,
     pub url: String,
     pub status: u16,
     pub depth: u32,

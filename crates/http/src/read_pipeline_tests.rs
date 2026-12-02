@@ -22,6 +22,7 @@ fn params(url: &str) -> ReadParams {
         format: "text".into(),
         max_length: 0,
         timeout: None,
+        tls_strict: false,
     }
 }
 
@@ -51,6 +52,7 @@ impl Handler for OkHandler {
             url: req.url,
             headers: HeaderMap::new(),
             body: "<html><body>content</body></html>".into(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -106,6 +108,7 @@ fn truncation_applied_when_max_length_set() {
         format: "text".into(),
         max_length: 50,
         timeout: None,
+        tls_strict: false,
     };
     let out = build_output(ext, &p, "direct", 0);
     assert!(out.content.len() <= 55);
@@ -436,6 +439,7 @@ impl Handler for FixedBodyHandler {
             url: req.url,
             headers: HeaderMap::new(),
             body: self.body.clone(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -466,6 +470,7 @@ async fn cli_and_api_paths_produce_same_read_output() {
         format: "markdown".into(),
         max_length: 0,
         timeout: None,
+        tls_strict: false,
     };
     // API construction: serde-deserialise JSON, as axum's `Json<ReadParams>`
     // does in the /read handler. The default format is "text" (content.rs).
@@ -500,6 +505,7 @@ async fn read_format_mapping_is_discriminating() {
         format: fmt.into(),
         max_length: 0,
         timeout: None,
+        tls_strict: false,
     };
 
     let md = read_page_inner(&http.with_authenticated(true), &mk("markdown"), &[]).await;
@@ -578,6 +584,7 @@ impl Handler for SlowHandler {
             url: req.url,
             headers: HeaderMap::new(),
             body: "<html><body>content</body></html>".into(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -607,6 +614,7 @@ async fn read_page_deadline_fires_within_bound() {
         format: "text".into(),
         max_length: 0,
         timeout: Some(1),
+        tls_strict: false,
     };
 
     let out = read_page(&http.with_authenticated(true), &p, &[]).await;
@@ -647,6 +655,7 @@ async fn read_page_default_timeout_does_not_fire_on_fast_response() {
         format: "text".into(),
         max_length: 0,
         timeout: None,
+        tls_strict: false,
     };
 
     let out = read_page(&http.with_authenticated(true), &p, &[]).await;
@@ -677,6 +686,7 @@ async fn read_page_timeout_zero_clamps_to_one_sec() {
         format: "text".into(),
         max_length: 0,
         timeout: Some(0),
+        tls_strict: false,
     };
 
     let out = read_page(&http.with_authenticated(true), &p, &[]).await;
@@ -710,6 +720,7 @@ async fn read_page_timeout_above_ceiling_clamps_down() {
         format: "text".into(),
         max_length: 0,
         timeout: Some(600),
+        tls_strict: false,
     };
 
     let out = read_page(&http.with_authenticated(true), &p, &[]).await;

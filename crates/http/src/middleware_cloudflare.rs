@@ -72,6 +72,7 @@ mod tests {
                 url: req.url,
                 headers,
                 body: self.body.clone(),
+                tls_unverified_reason: None,
             })
         }
     }
@@ -91,6 +92,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
         let err = handler.handle(req).await.unwrap_err();
         match err {
@@ -117,6 +119,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 200);
@@ -137,6 +140,7 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 503);

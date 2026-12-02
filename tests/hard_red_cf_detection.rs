@@ -19,6 +19,7 @@ fn resp(status: u16, body: &str, headers: Vec<(&str, &str)>) -> HttpResponse {
         url: "https://test.example.com".into(),
         headers: hm,
         body: body.to_owned(),
+        tls_unverified_reason: None,
     }
 }
 

@@ -53,6 +53,7 @@ pub fn build_read_params(args: &ReadArgs) -> Result<ReadParams, String> {
         format: args.format.clone(),
         max_length: args.max_length,
         timeout: args.timeout,
+        tls_strict: false,
     })
 }
 

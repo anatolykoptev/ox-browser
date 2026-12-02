@@ -32,8 +32,7 @@ impl Handler for Origin {
             status: 200,
             url: req.url,
             headers: Default::default(),
-            body: "<html><head><title>T</title></head><body><p>body text long enough to count as content for the extractor</p></body></html>".into(),
-        })
+            body: "<html><head><title>T</title></head><body><p>body text long enough to count as content for the extractor</p></body></html>".into(), tls_unverified_reason: None, })
     }
 }
 
