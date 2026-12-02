@@ -140,14 +140,18 @@ impl OxMcpServer {
         if ox_http::tor::json_mentions_onion(&body) {
             let json =
                 serde_json::json!({"error": ox_http::HttpError::OnionRequiresTor.to_string()});
-            return Ok(CallToolResult::error(vec![Content::text(json.to_string())]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                json.to_string(),
+            )]));
         }
         // go-wowa's Chrome would dial a caller-supplied `proxy` unchecked —
         // same vetting as the REST twin (per-request validator, issue #189;
         // blank = no proxy). Its refusal carries no userinfo.
         if let Err(e) = ox_js::vet_caller_proxy(&body) {
             let json = serde_json::json!({"error": e.to_string()});
-            return Ok(CallToolResult::error(vec![Content::text(json.to_string())]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                json.to_string(),
+            )]));
         }
         let (_, resp) = self
             .gobrowser_proxy
@@ -157,9 +161,9 @@ impl OxMcpServer {
         let json = serde_json::to_string(&resp).unwrap_or_default();
         let has_error = resp.get("error").and_then(|v| v.as_str()).is_some();
         if has_error {
-            return Ok(CallToolResult::error(vec![Content::text(json)]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(json)]));
         }
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
 

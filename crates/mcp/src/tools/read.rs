@@ -80,9 +80,9 @@ impl OxMcpServer {
         let is_err = output.error.is_some();
         let json = serde_json::to_string(&output).unwrap_or_default();
         if is_err {
-            Ok(CallToolResult::error(vec![Content::text(json)]))
+            Ok(CallToolResult::error(vec![ContentBlock::text(json)]))
         } else {
-            Ok(CallToolResult::success(vec![Content::text(json)]))
+            Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
         }
     }
 }

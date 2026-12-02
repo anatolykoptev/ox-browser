@@ -71,7 +71,7 @@ fn dispatch_deadline(
 // `#[tool_handler]` because the macro unconditionally appends its own
 // `call_tool`; the dispatch bound (issue #147) needs to wrap it.
 impl ServerHandler for OxMcpServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("ox-browser", env!("CARGO_PKG_VERSION")))
             .with_instructions("Stealth HTTP client with CF bypass and tech fingerprinting")
@@ -81,7 +81,7 @@ impl ServerHandler for OxMcpServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         // Bound the WHOLE tool call at dispatch — same seam as the REST
         // router layer (issue #147). `timeout`/`timeout_secs` is pulled
         // generically from `arguments`; tools that already declare the
@@ -95,9 +95,9 @@ impl ServerHandler for OxMcpServer {
         match bounded(deadline, self.tool_router.call(tcc)).await {
             CallOutcome::Ok(r) => r,
             CallOutcome::DeadlineExceeded { secs } => {
-                Ok(CallToolResult::error(vec![Content::text(format!(
-                    "deadline exceeded ({secs}s per-call bound)"
-                ))]))
+                Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(format!("deadline exceeded ({secs}s per-call bound)")),
+                ])))
             }
         }
     }
@@ -107,17 +107,20 @@ impl ServerHandler for OxMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult {
-            tools: self.tool_router.list_all(),
-            meta: None,
-            next_cursor: None,
-        })
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.tool_router.get(name).cloned()
     }
 }
+
+/// Largest `/mcp` POST body the transport accepts; larger requests get 413
+/// while the body is still streaming. Pinned to axum's 2 MiB REST default
+/// instead of rmcp's own 4 MiB, so both surfaces cap alike and an upstream
+/// default change cannot loosen it. Tool arguments are small; the only large
+/// input (`read` with caller HTML) is rejected on this surface anyway.
+pub const MCP_MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Build an Axum router that serves the MCP endpoint at `/mcp`.
 ///
@@ -145,7 +148,9 @@ pub fn build_mcp_router(
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default().disable_allowed_hosts(),
+        StreamableHttpServerConfig::default()
+            .disable_allowed_hosts()
+            .with_max_request_body_bytes(MCP_MAX_REQUEST_BODY_BYTES),
     );
 
     Router::new().nest_service("/mcp", service)

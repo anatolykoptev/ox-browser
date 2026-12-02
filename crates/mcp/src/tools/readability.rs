@@ -100,7 +100,7 @@ impl OxMcpServer {
 
         let json =
             serde_json::to_string(&result).unwrap_or_else(|e| format!(r#"{{"error":"{}"}}"#, e));
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
     /// Solve via headless browser, cache cookies, retry GET.

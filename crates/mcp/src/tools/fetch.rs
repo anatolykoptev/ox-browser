@@ -147,7 +147,7 @@ impl OxMcpServer {
             };
             let json =
                 serde_json::to_string(&result).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-            return Ok(CallToolResult::error(vec![Content::text(json)]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(json)]));
         }
 
         // Content type: explicit > default application/json (when body present).
@@ -211,7 +211,7 @@ impl OxMcpServer {
                 };
                 let json = serde_json::to_string(&result)
                     .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
             CallOutcome::Ok(Err(e)) => {
                 // A local limiter refusal is a typed result (`rate_limited`
@@ -234,7 +234,7 @@ impl OxMcpServer {
                 };
                 let json = serde_json::to_string(&result)
                     .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-                Ok(CallToolResult::error(vec![Content::text(json)]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(json)]))
             }
             // The per-call bound fired — distinct error string so a caller
             // can tell "I bounded this" from "the site failed" (issue #139).
@@ -252,7 +252,7 @@ impl OxMcpServer {
                 };
                 let json = serde_json::to_string(&result)
                     .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-                Ok(CallToolResult::error(vec![Content::text(json)]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(json)]))
             }
         }
     }
@@ -318,7 +318,7 @@ fn smart_ok(
         rate_limited: None,
     };
     let json = serde_json::to_string(&r).unwrap_or_default();
-    CallToolResult::success(vec![Content::text(json)])
+    CallToolResult::success(vec![ContentBlock::text(json)])
 }
 
 fn smart_error(start: Instant, e: &ox_http::HttpError) -> CallToolResult {
@@ -337,7 +337,7 @@ fn smart_error(start: Instant, e: &ox_http::HttpError) -> CallToolResult {
         rate_limited: refusal,
     };
     let json = serde_json::to_string(&r).unwrap_or_default();
-    CallToolResult::error(vec![Content::text(json)])
+    CallToolResult::error(vec![ContentBlock::text(json)])
 }
 
 #[cfg(test)]

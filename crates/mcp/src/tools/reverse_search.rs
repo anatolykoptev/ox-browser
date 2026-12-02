@@ -37,7 +37,9 @@ impl OxMcpServer {
         // to a third party. Refuse before any engine is built.
         if let Some(e) = ox_http::tor::refuse_onion_for_third_party(&input.url) {
             let json = serde_json::json!({"error": e.to_string()});
-            return Ok(CallToolResult::error(vec![Content::text(json.to_string())]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                json.to_string(),
+            )]));
         }
         let _start = Instant::now();
 
@@ -63,6 +65,6 @@ impl OxMcpServer {
 
         let json =
             serde_json::to_string(&result).unwrap_or_else(|e| format!(r#"{{"error":"{}"}}"#, e));
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }

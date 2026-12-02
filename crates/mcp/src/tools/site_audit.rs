@@ -45,7 +45,9 @@ impl OxMcpServer {
                     "error": e.to_string(),
                     "elapsed_ms": start.elapsed().as_millis() as u64,
                 });
-                return Ok(CallToolResult::error(vec![Content::text(json.to_string())]));
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    json.to_string(),
+                )]));
             }
         };
 
@@ -126,6 +128,6 @@ impl OxMcpServer {
         };
 
         let json = serde_json::to_string(&result).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
