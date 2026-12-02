@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.8](https://github.com/anatolykoptev/ox-browser/compare/v0.9.7...v0.9.8) (2026-12-02)
+
+
+### Added
+
+* **crawl:** make hybrid the default discovery mode ([#245](https://github.com/anatolykoptev/ox-browser/issues/245)) ([bae63a4](https://github.com/anatolykoptev/ox-browser/commit/bae63a4ef1a359928777737835f321e6a94396d4))
+
+
+### Fixed
+
+* **crawler:** never return more than max_pages pages ([#244](https://github.com/anatolykoptev/ox-browser/issues/244)) ([890bfba](https://github.com/anatolykoptev/ox-browser/commit/890bfba9a1f712c9583b2af45d2040b9107670f7))
+
 ## [0.9.7](https://github.com/anatolykoptev/ox-browser/compare/v0.9.6...v0.9.7) (2026-11-29)
 
 
