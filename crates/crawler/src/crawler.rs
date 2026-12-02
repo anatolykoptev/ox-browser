@@ -470,6 +470,18 @@ async fn ensure_robots_loaded(robots: &Mutex<RobotsCache>, host: &str) -> bool {
     true
 }
 
+/// One `index.jsonl` line for a page saved to disk: url, file, status, and the
+/// public-read TLS marker (`tls_verified: false` + reason) when the page was
+/// served over an unverified connection.
+fn index_entry(url: &str, file: &str, status: u16, tls: Option<&ox_http::TlsUnverified>) -> String {
+    let mut entry = serde_json::json!({ "url": url, "file": file, "status": status });
+    if let Some(t) = tls {
+        entry["tls_verified"] = serde_json::Value::Bool(t.tls_verified);
+        entry["tls_unverified_reason"] = serde_json::Value::String(t.tls_unverified_reason.clone());
+    }
+    entry.to_string()
+}
+
 /// Whether `candidate` may be crawled: an http(s) URL inside the crawl scope.
 /// The one decision for discovered links and sitemap entries alike.
 fn in_crawl_scope(scope: &CrawlScope, seed_url: &Url, candidate: &Url) -> bool {
@@ -531,6 +543,7 @@ async fn process_page(
                 sitemap_lastmod: None,
                 sitemap_priority: None,
                 file_path: None,
+                tls: None,
             });
         }
     }
@@ -553,9 +566,12 @@ async fn process_page(
                 sitemap_lastmod: None,
                 sitemap_priority: None,
                 file_path: None,
+                tls: None,
             });
         }
     };
+
+    let tls = resp.tls_unverified();
 
     // Content dedup
     {
@@ -575,6 +591,7 @@ async fn process_page(
                 sitemap_lastmod: None,
                 sitemap_priority: None,
                 file_path: None,
+                tls: None,
             });
         }
     }
@@ -647,8 +664,8 @@ async fn process_page(
                 {
                     let _ = writeln!(
                         f,
-                        r#"{{"url":"{}","file":"{}","status":{}}}"#,
-                        url_str, filename, status
+                        "{}",
+                        index_entry(url_str, &filename, status, tls.as_ref())
                     );
                 }
                 Some(path)
@@ -689,6 +706,7 @@ async fn process_page(
         },
         sitemap_priority: None,
         file_path,
+        tls,
     })
 }
 
@@ -991,5 +1009,38 @@ mod tests {
         let a = a.await.unwrap();
         let b = b.await.unwrap();
         assert!(a && b, "two distinct hosts must each get their own fetcher");
+    }
+}
+
+#[cfg(test)]
+mod tls_index_tests {
+    use super::index_entry;
+    use ox_http::TlsUnverified;
+
+    /// The persisted `index.jsonl` entry must say a page came over an
+    /// unverified connection, like the streamed result does, and stay valid
+    /// JSON for any URL.
+    #[test]
+    fn index_entry_records_the_unverified_marker() {
+        let tls = TlsUnverified::new("self_signed");
+        let line: serde_json::Value = serde_json::from_str(&index_entry(
+            "https://a.example/\"x",
+            "page_0001.md",
+            200,
+            Some(&tls),
+        ))
+        .expect("json");
+        assert_eq!(line["url"], "https://a.example/\"x");
+        assert_eq!(line["tls_verified"], false);
+        assert_eq!(line["tls_unverified_reason"], "self_signed");
+
+        let plain: serde_json::Value = serde_json::from_str(&index_entry(
+            "https://a.example/",
+            "page_0001.md",
+            200,
+            None,
+        ))
+        .expect("json");
+        assert!(plain.get("tls_verified").is_none(), "{plain}");
     }
 }

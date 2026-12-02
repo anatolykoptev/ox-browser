@@ -97,11 +97,15 @@ mod onion_refusal_tests;
 #[path = "rate_limited_tests.rs"]
 mod rate_limited_tests;
 
+#[cfg(test)]
+#[path = "tls_stamp_tests.rs"]
+mod tls_stamp_tests;
+
 #[tool_router]
 impl OxMcpServer {
     #[tool(
         name = "fetch",
-        description = "Stealth HTTP fetch via wreq+BoringSSL with TLS fingerprint impersonation. Supports GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, TRACE. Method defaults to GET (or POST when a body is supplied). Returns status, headers, body, and Cloudflare detection info."
+        description = "Stealth HTTP fetch via wreq+BoringSSL with TLS fingerprint impersonation. Supports GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, TRACE. Method defaults to GET (or POST when a body is supplied). Returns status, headers, body, and Cloudflare detection info. A public GET/HEAD whose server certificate fails verification (unknown or removed root, expired, hostname mismatch, self-signed) is retried once without verification and returned with tls_verified:false and tls_unverified_reason; pass tls_strict:true to refuse such a page instead."
     )]
     async fn fetch(
         &self,
@@ -179,7 +183,7 @@ impl OxMcpServer {
 
     #[tool(
         name = "read",
-        description = "Read and extract content from any URL. Returns clean text, markdown, or HTML. Automatically handles Cloudflare bypass, anti-bot detection, retries, and content extraction. Use this as the default tool for reading web pages, articles, blog posts, documentation."
+        description = "Read and extract content from any URL. Returns clean text, markdown, or HTML. Automatically handles Cloudflare bypass, anti-bot detection, retries, and content extraction. Use this as the default tool for reading web pages, articles, blog posts, documentation. A page whose server certificate fails verification (unknown or removed root, expired, hostname mismatch, self-signed) is still returned after one unverified retry, marked tls_verified:false with tls_unverified_reason; pass tls_strict:true to refuse such pages instead."
     )]
     async fn read(
         &self,
@@ -205,7 +209,7 @@ impl OxMcpServer {
 
     #[tool(
         name = "crawl",
-        description = "Site crawler with hybrid (default), sitemap, or BFS discovery. Starts from seed URL, discovers pages via sitemap.xml and links (hybrid), sitemap.xml only, or links only (discovery: bfs). Respects robots.txt, deduplicates URLs and content, converts HTML to markdown. Supports sitemap filtering, date-based filtering, and file output."
+        description = "Site crawler with hybrid (default), sitemap, or BFS discovery. Starts from seed URL, discovers pages via sitemap.xml and links (hybrid), sitemap.xml only, or links only (discovery: bfs). Respects robots.txt, deduplicates URLs and content, converts HTML to markdown. Supports sitemap filtering, date-based filtering, and file output. A page whose server certificate fails verification (unknown or removed root, expired, hostname mismatch, self-signed) is still crawled after one unverified retry, marked tls_verified:false with tls_unverified_reason; pass tls_strict:true to refuse such pages instead."
     )]
     async fn crawl(
         &self,

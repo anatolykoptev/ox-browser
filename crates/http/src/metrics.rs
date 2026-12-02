@@ -717,6 +717,12 @@ pub fn render() -> String {
             rows: TOR_FAILURE_ROWS,
         },
         LabelledCounter {
+            name: "oxbrowser_tls_unverified_fallback_total",
+            help: "Public reads retried once without certificate verification after a verification failure, by reason (self_signed, unknown_issuer, expired, not_yet_valid, hostname_mismatch, other). Only credential-free, unproxied GET/HEAD reads that did not set tls_strict.",
+            label: "reason",
+            rows: crate::tls_fallback::FALLBACK_ROWS,
+        },
+        LabelledCounter {
             name: "oxbrowser_auth_requests_total",
             help: "Inbound requests seen by the auth gate (health excluded), by decision. ok_secret/ok_bearer = authenticated; missing/unverifiable = no usable credential (allowed only in soft mode); invalid = wrong or empty credential (always 401); unconfigured = no credential configured (fail closed); insecure = OX_AUTH_ALLOW_INSECURE.",
             label: "result",
@@ -907,6 +913,27 @@ mod tests {
             assert!(
                 body.lines().any(|l| l.starts_with(&format!("{series} "))),
                 "missing sample line for {series}"
+            );
+        }
+        // The labelled public-read TLS fallback counter: one TYPE line, one
+        // labelled sample per reason.
+        assert!(
+            body.contains("# TYPE oxbrowser_tls_unverified_fallback_total counter"),
+            "missing TYPE line for oxbrowser_tls_unverified_fallback_total"
+        );
+        for reason in [
+            "self_signed",
+            "unknown_issuer",
+            "expired",
+            "not_yet_valid",
+            "hostname_mismatch",
+            "other",
+        ] {
+            assert!(
+                body.contains(&format!(
+                    "oxbrowser_tls_unverified_fallback_total{{reason=\"{reason}\"}} "
+                )),
+                "missing fallback sample for {reason}"
             );
         }
         // The labelled /fetch outcome counter: one TYPE line, five labelled
@@ -1135,6 +1162,7 @@ mod tests {
             url: "https://x.test".into(),
             headers: HeaderMap::new(),
             body: String::new(),
+            tls_unverified_reason: None,
         }
     }
 

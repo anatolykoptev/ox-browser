@@ -36,6 +36,7 @@ fn read_output_skips_none_error() {
         extraction_note: None,
         quality: None,
         rate_limited: None,
+        tls: None,
     };
     let json = serde_json::to_value(&out).unwrap();
     assert!(!json.as_object().unwrap().contains_key("error"));
@@ -66,6 +67,7 @@ fn read_output_includes_error() {
         extraction_note: None,
         quality: None,
         rate_limited: None,
+        tls: None,
     };
     let json = serde_json::to_value(&out).unwrap();
     assert_eq!(json["error"], "fail");

@@ -199,6 +199,7 @@ mod tests {
             extraction_note: None,
             quality: None,
             rate_limited: None,
+            tls: None,
         }
     }
 
@@ -331,6 +332,7 @@ mod tests {
             extraction_note: None,
             quality: None,
             rate_limited: None,
+            tls: None,
         };
 
         let out = to_llm_text(&result);

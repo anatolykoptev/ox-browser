@@ -79,6 +79,7 @@ mod tests {
                 url: req.url,
                 headers: self.headers.clone(),
                 body: String::new(),
+                tls_unverified_reason: None,
             })
         }
     }
@@ -103,6 +104,8 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         }
     }
 

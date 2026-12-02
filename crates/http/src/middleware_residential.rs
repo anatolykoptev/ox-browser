@@ -111,6 +111,7 @@ mod tests {
             url: url.to_owned(),
             headers: HeaderMap::new(),
             body: "ok".to_owned(),
+            tls_unverified_reason: None,
         }
     }
 
@@ -122,6 +123,8 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         }
     }
 
@@ -190,6 +193,7 @@ mod tests {
                         url: req.url,
                         headers: HeaderMap::new(),
                         body: "cf-body".to_owned(),
+                        tls_unverified_reason: None,
                     }),
                 ))
             }
@@ -213,6 +217,8 @@ mod tests {
             body: Some("payload".into()),
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 403);

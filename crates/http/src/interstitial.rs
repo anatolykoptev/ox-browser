@@ -682,6 +682,7 @@ mod tests {
             url: "https://example.test/".into(),
             headers: hm,
             body: body.to_owned(),
+            tls_unverified_reason: None,
         }
     }
 

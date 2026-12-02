@@ -40,8 +40,7 @@ async fn read_reports_quality_additively() {
                 status: 200,
                 url: req.url,
                 headers: Default::default(),
-                body: "<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission to access this page.</p></body></html>".into(),
-            })
+                body: "<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission to access this page.</p></body></html>".into(), tls_unverified_reason: None, })
         }
     }
     let http = HttpClient::with_chain(
@@ -112,8 +111,7 @@ async fn supplied_html_makes_no_outbound_call_through_the_router() {
                 status: 200,
                 url: req.url,
                 headers: Default::default(),
-                body: "<html><head><title>Fetched</title></head><body><p>fetched body text that is long enough to count as content for the extractor</p></body></html>".into(),
-            })
+                body: "<html><head><title>Fetched</title></head><body><p>fetched body text that is long enough to count as content for the extractor</p></body></html>".into(), tls_unverified_reason: None, })
         }
     }
     struct Provider;
@@ -262,8 +260,7 @@ async fn read_answers_429_with_retry_after_on_a_limiter_refusal() {
                 status: 200,
                 url: req.url,
                 headers: Default::default(),
-                body: "<html><head><title>T</title></head><body><p>body text long enough to count as content for the extractor</p></body></html>".into(),
-            })
+                body: "<html><head><title>T</title></head><body><p>body text long enough to count as content for the extractor</p></body></html>".into(), tls_unverified_reason: None, })
         }
     }
     let limiter = Arc::new(DomainLimiter::new(vec![DomainConfig {

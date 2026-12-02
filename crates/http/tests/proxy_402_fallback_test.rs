@@ -683,6 +683,8 @@ async fn b_invalid_proxy_url_fails_closed() {
         body: None,
         proxy: Some("not-a-valid-url".into()),
         authenticated: false,
+        tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let result = client.execute(req).await;
 
@@ -900,6 +902,8 @@ async fn unknown_proxy_scheme_is_refused_not_served_direct() {
                 body: None,
                 proxy: Some(proxy.into()),
                 authenticated: false,
+                tls_fallback: false,
+                tls_fallback_spent: Default::default(),
             })
             .await;
         assert!(
@@ -982,6 +986,8 @@ async fn pool_and_static_proxy_socks_is_refused_never_dialled() {
                 body: None,
                 proxy: None,
                 authenticated: false,
+                tls_fallback: false,
+                tls_fallback_spent: Default::default(),
             })
             .await;
         // An http target through an http forward proxy is an absolute-form
@@ -1032,6 +1038,8 @@ async fn pool_and_static_proxy_socks_is_refused_never_dialled() {
                             body: None,
                             proxy: None,
                             authenticated: false,
+                            tls_fallback: false,
+                            tls_fallback_spent: Default::default(),
                         })
                         .await
                 }
@@ -1140,6 +1148,8 @@ async fn smuggled_proxy_urls_fail_closed_without_leaking() {
                             body: None,
                             proxy: per_request,
                             authenticated: false,
+                            tls_fallback: false,
+                            tls_fallback_spent: Default::default(),
                         })
                         .await
                 }

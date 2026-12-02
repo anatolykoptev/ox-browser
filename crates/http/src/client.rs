@@ -39,6 +39,11 @@ pub struct HttpClient {
     /// [`Request::authenticated`]. False unless the caller went through
     /// [`HttpClient::with_authenticated`] with the gate's decision.
     authenticated: bool,
+    /// Opt-in to the public-read TLS fallback, stamped onto every [`Request`]
+    /// this client builds — see [`Request::tls_fallback`] and
+    /// [`HttpClient::with_tls_fallback`]. `false` (strict) unless a public-read
+    /// entry point asked for it.
+    tls_fallback: bool,
 }
 
 impl HttpClient {
@@ -93,6 +98,27 @@ impl HttpClient {
         // Tor client for `.onion` targets (ox-browser#188): own proxy, own
         // resolver, own redirect policy — shares nothing with the clients above.
         let tor_client = Self::build_tor_client(&config, emulation.as_ref())?;
+        // Public-read TLS fallback pair: no proxy, no cookie jar, same SSRF
+        // resolver, and NO redirect following — the handler walks the redirect
+        // chain hop by hop, so only the hop that fails verification is retried
+        // without it. Only ever used for a request that opted in and carries no
+        // credentials.
+        let replay = crate::handler_reqwest::ReplayClients {
+            strict: wreq_transport_core(
+                config.timeout,
+                config.max_redirects,
+                emulation.as_ref(),
+                Upstream::Direct,
+                Posture::REPLAY_STRICT,
+            )?,
+            unverified: wreq_transport_core(
+                config.timeout,
+                config.max_redirects,
+                emulation.as_ref(),
+                Upstream::Direct,
+                Posture::REPLAY_UNVERIFIED,
+            )?,
+        };
         let max_redirects = config.max_redirects;
         let max_body_bytes = config.max_body_bytes;
         let base: Arc<dyn Handler> = if let Some(ref pool) = config.proxy_pool {
@@ -105,6 +131,7 @@ impl HttpClient {
                     max_body_bytes,
                 )
                 .with_direct_fallback(direct_client)
+                .with_replay_clients(replay.clone())
                 .with_tor_opt(tor_client.clone())
                 .with_lookup(Arc::clone(&lookup)),
             )
@@ -117,6 +144,7 @@ impl HttpClient {
                     max_body_bytes,
                 )
                 .with_direct_fallback(direct_client)
+                .with_replay_clients(replay.clone())
                 .with_tor_opt(tor_client.clone())
                 .with_lookup(Arc::clone(&lookup)),
             )
@@ -128,6 +156,7 @@ impl HttpClient {
                     max_redirects,
                     max_body_bytes,
                 )
+                .with_replay_clients(replay)
                 .with_tor_opt(tor_client.clone())
                 .with_lookup(Arc::clone(&lookup)),
             )
@@ -139,6 +168,7 @@ impl HttpClient {
             handler,
             config: Arc::new(config),
             authenticated: false,
+            tls_fallback: false,
         })
     }
 
@@ -155,6 +185,23 @@ impl HttpClient {
             handler: Arc::clone(&self.handler),
             config: Arc::clone(&self.config),
             authenticated,
+            tls_fallback: self.tls_fallback,
+        }
+    }
+    /// Return a view whose outgoing [`Request`]s opt in (`enabled`) to the
+    /// public-read TLS fallback ([`crate::tls_fallback`]): on a certificate
+    /// verification failure the handler retries ONCE with verification off and
+    /// marks the response. Strict (`false`) is the default of every client, so
+    /// only an entry point that reads public pages and carries none of our
+    /// credentials calls this; the handler still refuses the fallback for a
+    /// request with a cookie/authorization header, a body or a proxy.
+    #[must_use]
+    pub fn with_tls_fallback(&self, enabled: bool) -> Self {
+        Self {
+            handler: Arc::clone(&self.handler),
+            config: Arc::clone(&self.config),
+            authenticated: self.authenticated,
+            tls_fallback: enabled,
         }
     }
 
@@ -262,6 +309,9 @@ impl HttpClient {
             body,
             proxy: None,
             authenticated: self.authenticated,
+            tls_fallback: self.tls_fallback,
+            // A fresh fallback budget per logical request.
+            tls_fallback_spent: Default::default(),
         }
     }
 
@@ -294,7 +344,7 @@ impl HttpClient {
             config.max_redirects,
             emulation,
             Upstream::from_opt(config.proxy_url.as_deref()),
-            true,
+            Posture::VERIFIED_JAR,
         )
     }
 
@@ -310,7 +360,7 @@ impl HttpClient {
             config.max_redirects,
             emulation,
             Upstream::Direct,
-            true,
+            Posture::VERIFIED_JAR,
         )
     }
 
@@ -332,7 +382,7 @@ impl HttpClient {
             config.max_redirects,
             emulation,
             Upstream::Tor(&tor),
-            true,
+            Posture::VERIFIED_JAR,
         )
         .map(Some)
     }
@@ -346,6 +396,7 @@ impl HttpClient {
             handler,
             config: Arc::new(config),
             authenticated: false,
+            tls_fallback: false,
         }
     }
 
@@ -363,6 +414,7 @@ impl HttpClient {
             handler,
             config: Arc::new(config),
             authenticated: false,
+            tls_fallback: false,
         }
     }
 }
@@ -530,12 +582,51 @@ impl<'a> Upstream<'a> {
     }
 }
 
+/// Cookie jar and certificate-verification choice of a wreq client built by
+/// [`wreq_transport_core`]. Every client is `VERIFIED_*` except the one
+/// public-read fallback sibling.
+#[derive(Clone, Copy)]
+struct Posture {
+    cookie_store: bool,
+    verify_tls: bool,
+    /// `false` → the client returns 3xx responses instead of following them.
+    follow_redirects: bool,
+}
+impl Posture {
+    /// The normal clients: certificate verification on, in-memory cookie jar.
+    const VERIFIED_JAR: Self = Self {
+        cookie_store: true,
+        verify_tls: true,
+        follow_redirects: true,
+    };
+    /// Verification on, no jar (the media client).
+    const VERIFIED_NO_JAR: Self = Self {
+        cookie_store: false,
+        verify_tls: true,
+        follow_redirects: true,
+    };
+    /// Public-read fallback replay, verified half: re-fetches a hop strictly.
+    /// No jar, no redirect following.
+    const REPLAY_STRICT: Self = Self {
+        cookie_store: false,
+        verify_tls: true,
+        follow_redirects: false,
+    };
+    /// Public-read fallback replay, unverified half: verification off for the
+    /// ONE hop that failed it; no jar (it can never replay a cookie a verified
+    /// attempt stored), no redirect following (every new hop starts strict).
+    const REPLAY_UNVERIFIED: Self = Self {
+        cookie_store: false,
+        verify_tls: false,
+        follow_redirects: false,
+    };
+}
 fn wreq_transport_core(
     timeout: Duration,
     max_redirects: usize,
     emulation: Option<&wreq::Emulation>,
     upstream: Upstream<'_>,
-    cookie_store: bool,
+    posture: Posture,
 ) -> Result<Client> {
     let builder = Client::builder().timeout(timeout);
     let mut builder = match upstream {
@@ -558,8 +649,21 @@ fn wreq_transport_core(
             .redirect(ssrf_redirect_policy(max_redirects)),
     };
 
-    if cookie_store {
+    if !posture.follow_redirects {
+        builder = builder.redirect(wreq::redirect::Policy::none());
+    }
+    if posture.cookie_store {
         builder = builder.cookie_store(true);
+    }
+    if !posture.verify_tls {
+        // Certificate AND hostname verification off — public-read fallback
+        // only; see `crate::tls_fallback`.
+        // `tls_info` hands the handler the peer's leaf certificate so the
+        // response can say WHY verification failed.
+        builder = builder
+            .tls_cert_verification(false)
+            .tls_verify_hostname(false)
+            .tls_info(true);
     }
 
     let proxy_url = match upstream {
@@ -625,7 +729,7 @@ pub fn build_profiled_wreq_client(
         max_redirects,
         emulation.as_ref(),
         Upstream::from_opt(proxy),
-        false,
+        Posture::VERIFIED_NO_JAR,
     )
 }
 
@@ -666,6 +770,7 @@ mod tests {
                 url: req.url,
                 headers: wreq::header::HeaderMap::new(),
                 body: String::new(),
+                tls_unverified_reason: None,
             })
         }
     }
@@ -731,6 +836,7 @@ mod tests {
                     url: req.url,
                     headers: wreq::header::HeaderMap::new(),
                     body: String::new(),
+                    tls_unverified_reason: None,
                 })
             }
         }

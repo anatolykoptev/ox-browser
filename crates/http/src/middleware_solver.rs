@@ -163,6 +163,7 @@ impl SolverHandler {
                 url: req.url.clone(),
                 headers: wreq::header::HeaderMap::new(),
                 body: body.clone(),
+                tls_unverified_reason: None,
             });
         }
 

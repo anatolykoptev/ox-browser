@@ -38,6 +38,7 @@ fn load(name: &str) -> HttpResponse {
         url: "https://example.test/".into(),
         headers,
         body: body.to_owned(),
+        tls_unverified_reason: None,
     }
 }
 
@@ -180,6 +181,7 @@ fn html_response(body: String) -> HttpResponse {
         url: "https://example.test/article".into(),
         headers,
         body,
+        tls_unverified_reason: None,
     }
 }
 

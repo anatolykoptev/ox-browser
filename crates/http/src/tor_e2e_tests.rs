@@ -121,6 +121,8 @@ fn get(url: &str, proxy: Option<String>) -> Request {
         body: None,
         proxy,
         authenticated: false,
+        tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     }
 }
 
@@ -397,6 +399,7 @@ impl Handler for Recorder {
             url,
             headers: HeaderMap::new(),
             body: "hidden service says no".into(),
+            tls_unverified_reason: None,
         })
     }
 }
@@ -520,6 +523,7 @@ fn redirect_resp(status: u16, from: &str, location: &str) -> HttpResponse {
         url: from.into(),
         headers,
         body: String::new(),
+        tls_unverified_reason: None,
     }
 }
 

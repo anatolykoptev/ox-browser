@@ -124,6 +124,7 @@ mod tests {
             url: "https://example.com".into(),
             headers,
             body: body.to_owned(),
+            tls_unverified_reason: None,
         }
     }
 
@@ -136,6 +137,7 @@ mod tests {
             url: "https://example.com".into(),
             headers,
             body: body.to_owned(),
+            tls_unverified_reason: None,
         }
     }
 
@@ -242,6 +244,7 @@ mod tests {
             url: "https://example.com".into(),
             headers,
             body: "<html>Just a moment...</html>".into(),
+            tls_unverified_reason: None,
         };
         let cf = detect_cloudflare(&resp).unwrap();
         assert_eq!(cf.challenge_type, ChallengeType::ManagedChallenge);
@@ -257,6 +260,7 @@ mod tests {
             url: "https://example.com".into(),
             headers,
             body: "<html><script>window._cf_chl_opt={}</script></html>".into(),
+            tls_unverified_reason: None,
         };
         let cf = detect_cloudflare(&resp).unwrap();
         assert_eq!(cf.challenge_type, ChallengeType::ManagedChallenge);
@@ -270,8 +274,7 @@ mod tests {
             status: 200,
             url: "https://example.com".into(),
             headers,
-            body: "<html><script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1\"></script></html>".into(),
-        };
+            body: "<html><script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1\"></script></html>".into(), tls_unverified_reason: None, };
         let cf = detect_cloudflare(&resp).unwrap();
         assert_eq!(cf.challenge_type, ChallengeType::ManagedChallenge);
     }
@@ -295,6 +298,7 @@ mod tests {
             url: "https://example.com".into(),
             headers,
             body: "<html><div class=\"cf-turnstile\"></div></html>".into(),
+            tls_unverified_reason: None,
         };
         let cf = detect_cloudflare(&resp).unwrap();
         assert_eq!(cf.challenge_type, ChallengeType::Turnstile);

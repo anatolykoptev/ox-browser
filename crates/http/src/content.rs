@@ -53,6 +53,12 @@ pub struct ReadParams {
     /// (`OX_READ_HTML_MAX_BYTES`, default 2 MiB).
     #[serde(default)]
     pub html: Option<String>,
+    /// `true` disables the public-read TLS fallback for this call: a page whose
+    /// certificate fails verification (unknown root, expired, hostname
+    /// mismatch, self-signed) is then an error instead of being returned with
+    /// `tls_verified: false`. Default `false` — see [`crate::tls_fallback`].
+    #[serde(default)]
+    pub tls_strict: bool,
 }
 
 fn default_format() -> String {
@@ -62,6 +68,10 @@ fn default_format() -> String {
 /// Shared output from read pipeline.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReadOutput {
+    /// Present (`tls_verified: false` + reason) only when the page was served
+    /// over an unverified connection by the public-read TLS fallback.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls_fallback::TlsUnverified>,
     pub title: String,
     pub content: String,
     pub author: String,

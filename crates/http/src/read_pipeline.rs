@@ -96,6 +96,13 @@ async fn read_page_inner(
     // (rather than taking a separate bool a caller could desynchronise) for
     // the chrome-secret and solver-negcache cohort gates (SEC-CR-018).
     let authenticated = http.is_authenticated();
+    // `read` is a public read: opt this call's requests in to the TLS fallback
+    // unless the caller set `tls_strict`. Every Request built from here on
+    // carries the stamp; the handler still refuses it for a request with a
+    // cookie/authorization header, a body or a proxy (the solver / residential
+    // re-sends), and the chrome/solver paths use their own strict clients.
+    let public_http = http.with_tls_fallback(!params.tls_strict);
+    let http = &public_http;
     let start = Instant::now();
     crate::metrics::record_read();
     let format = ContentFormat::from_param(&params.format);
@@ -289,6 +296,7 @@ async fn read_page_inner(
     );
     let mut output = build_output(extracted, params, "direct", elapsed(start));
     output.quality = Some(quality);
+    output.tls = resp.tls_unverified();
     output
 }
 
@@ -605,6 +613,7 @@ pub fn build_output(
             extraction_note: ext.extraction_note.clone(),
             quality: None,
             rate_limited: None,
+            tls: None,
         };
         c = crate::llm::to_llm_text(&raw_output);
     }
@@ -635,6 +644,7 @@ pub fn build_output(
         extraction_note: ext.extraction_note,
         quality: None,
         rate_limited: None,
+        tls: None,
     }
 }
 
@@ -661,6 +671,7 @@ pub fn build_error_output(params: &ReadParams, method: &str, ms: u64, msg: &str)
         extraction_note: None,
         quality: None,
         rate_limited: None,
+        tls: None,
     }
 }
 

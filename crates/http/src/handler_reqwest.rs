@@ -14,6 +14,15 @@ use crate::proxy_fallback::{looks_like_proxy_dial_failure, record_proxy_dial_fal
 use crate::proxy_pool::ProxyPool;
 use crate::{HttpError, HttpResponse, Result};
 
+/// The two clients of the public-read TLS fallback: the same transport as the
+/// verified clients (SSRF resolver, no proxy, no cookie jar, NO redirect
+/// following), one verifying and one not. See [`crate::tls_fallback`].
+#[derive(Clone)]
+pub struct ReplayClients {
+    pub strict: Client,
+    pub unverified: Client,
+}
+
 /// Handler that executes HTTP requests using a [`wreq::Client`].
 ///
 /// Sits at the bottom of the middleware chain. Converts the generic
@@ -67,6 +76,10 @@ pub struct WreqHandler {
     /// requests use ONLY this client: never `client`, the pool, a per-request
     /// proxy or `direct_client`.
     tor: Option<Client>,
+    /// The public-read TLS fallback clients (see [`crate::tls_fallback`]): used
+    /// only for a request that opted in and passes
+    /// [`crate::tls_fallback::eligible`].
+    replay: Option<ReplayClients>,
     /// Pre-resolve DNS lookup used to vet a re-routed redirect hop (the system
     /// resolver in production; injectable for tests).
     lookup: crate::middleware_ssrf::LookupHost,
@@ -98,6 +111,7 @@ impl WreqHandler {
             max_redirects,
             max_body_bytes,
             tor: None,
+            replay: None,
             lookup: crate::middleware_ssrf::system_lookup(),
         }
     }
@@ -121,6 +135,7 @@ impl WreqHandler {
             max_redirects,
             max_body_bytes,
             tor: None,
+            replay: None,
             lookup: crate::middleware_ssrf::system_lookup(),
         }
     }
@@ -133,6 +148,13 @@ impl WreqHandler {
         self
     }
 
+    /// Attach the clients used by the public-read TLS fallback. Without them
+    /// every request stays strict.
+    #[must_use]
+    pub fn with_replay_clients(mut self, replay: ReplayClients) -> Self {
+        self.replay = Some(replay);
+        self
+    }
     /// Attach the Tor client used for every `.onion` request. See
     /// [`crate::tor`].
     #[must_use]
@@ -167,6 +189,18 @@ impl WreqHandler {
         req: &Request,
         skip_proxy: bool,
     ) -> Result<HttpResponse> {
+        Ok(self.execute_with_peer(client, req, skip_proxy).await?.0)
+    }
+
+    /// [`Self::execute_with`] that also returns the peer's leaf certificate
+    /// (DER) when `client` was built with `tls_info` — only the public-read
+    /// fallback client is, to name why verification failed.
+    async fn execute_with_peer(
+        &self,
+        client: &Client,
+        req: &Request,
+        skip_proxy: bool,
+    ) -> Result<(HttpResponse, Option<Vec<u8>>)> {
         let mut builder = match req.method.to_uppercase().as_str() {
             "GET" => client.get(&req.url),
             "POST" => client.post(&req.url),
@@ -290,6 +324,10 @@ impl WreqHandler {
             "wreq: response received"
         );
 
+        let peer_leaf = resp
+            .extensions()
+            .get::<wreq::tls::TlsInfo>()
+            .and_then(|t| t.peer_certificate().map(<[u8]>::to_vec));
         let status = resp.status().as_u16();
         let final_url = resp.uri().to_string();
         let headers = resp.headers().clone();
@@ -302,12 +340,16 @@ impl WreqHandler {
         // client, not this handler.
         let body = read_text_capped(resp, self.max_body_bytes).await?;
 
-        Ok(HttpResponse {
-            status,
-            url: final_url,
-            headers,
-            body,
-        })
+        Ok((
+            HttpResponse {
+                status,
+                url: final_url,
+                headers,
+                body,
+                tls_unverified_reason: None,
+            },
+            peer_leaf,
+        ))
     }
 
     /// True if the first attempt would route through *some* proxy (per-request
@@ -328,12 +370,21 @@ impl Handler for WreqHandler {
     async fn handle(&self, req: Request) -> Result<HttpResponse> {
         let mut req = req;
         let mut hops = 0usize;
+        // The unverified marker of an earlier clearnet hop survives a reroute
+        // across the onion boundary: the final response may come from Tor.
+        let mut carried: Option<String> = None;
         loop {
-            let resp = self.handle_hop(&req).await?;
+            let mut resp = self.handle_hop(&req).await?;
+            if resp.tls_unverified_reason.is_some() {
+                carried.clone_from(&resp.tls_unverified_reason);
+            }
             // A redirect that crosses the onion boundary is handed back by
             // both clients' redirect policies instead of being followed in
             // place; route the new URL afresh.
             let Some(next) = onion_boundary_redirect(&req, &resp) else {
+                if resp.tls_unverified_reason.is_none() {
+                    resp.tls_unverified_reason = carried;
+                }
                 return Ok(resp);
             };
             hops += 1;
@@ -416,6 +467,20 @@ impl WreqHandler {
             record_tor_outcome(&primary);
             return primary;
         }
+        // Public-read TLS fallback: only an unproxied, opted-in, credential-free
+        // read whose attempt failed certificate verification (never any other
+        // error). Disjoint from the proxy-dial fallback below (`!used_proxy`).
+        if !used_proxy
+            && let Some(replay) = self.replay.as_ref()
+            && let Err(HttpError::Request(ref e)) = primary
+            && crate::tls_fallback::is_cert_verify_failure(e)
+            && crate::tls_fallback::eligible(req)
+            // One fallback per LOGICAL request: the retry and solver
+            // middlewares re-send clones that share this budget.
+            && req.claim_tls_fallback()
+        {
+            return self.fall_back_unverified(replay, req).await;
+        }
         let Some(ref direct) = self.direct_client else {
             return primary;
         };
@@ -442,6 +507,105 @@ impl WreqHandler {
             }
             other => other,
         }
+    }
+
+    /// Re-walk `req` hop by hop after the verified attempt failed certificate
+    /// verification. Each hop is fetched strictly first and only a hop that
+    /// itself fails verification is retried on the unverified client, so a
+    /// verified origin is never replayed without verification and every new
+    /// redirect hop starts strict again. The reason comes from the certificate
+    /// of the hop that failed. The replay clients have no proxy and no cookie
+    /// jar and use the SSRF connect-time resolver; each redirect target is
+    /// vetted like a fresh request and is refused when it carries userinfo.
+    async fn fall_back_unverified(
+        &self,
+        replay: &ReplayClients,
+        req: &Request,
+    ) -> Result<HttpResponse> {
+        let host_of = |u: &str| crate::url_util::extract_host(u).unwrap_or_default();
+        let mut url = req.url.clone();
+        let mut first_reason: Option<crate::tls_fallback::CertFailure> = None;
+        for _ in 0..=self.max_redirects {
+            if crate::tls_fallback::url_has_userinfo(&url) {
+                return Err(HttpError::InvalidUrl(
+                    "a URL with credentials is never fetched over the TLS fallback".into(),
+                ));
+            }
+            let hop = Request {
+                url: url.clone(),
+                ..req.clone()
+            };
+            let resp = match self.execute_with_peer(&replay.strict, &hop, true).await {
+                Ok((resp, _)) => resp,
+                Err(HttpError::Request(e)) if crate::tls_fallback::is_cert_verify_failure(&e) => {
+                    let (resp, peer_leaf) = self
+                        .execute_with_peer(&replay.unverified, &hop, true)
+                        .await?;
+                    let reason = crate::tls_fallback::classify_peer(
+                        peer_leaf.as_deref(),
+                        &host_of(&url),
+                        &host_of(&resp.url),
+                        std::time::SystemTime::now(),
+                    );
+                    crate::tls_fallback::record_fallback(&url, reason);
+                    first_reason.get_or_insert(reason);
+                    resp
+                }
+                Err(e) => return Err(e),
+            };
+            match self.next_fallback_hop(&resp)? {
+                Some(next) => url = next,
+                None => {
+                    let mut resp = resp;
+                    resp.tls_unverified_reason = first_reason.map(|r| r.as_str().to_owned());
+                    return Ok(resp);
+                }
+            }
+        }
+        Err(HttpError::InvalidUrl(
+            "too many redirects on the TLS fallback".into(),
+        ))
+    }
+
+    /// The next hop of a redirect response, or `None` when `resp` is not a
+    /// followable redirect (including one that crosses the onion boundary,
+    /// which the caller's routing loop handles). Errors when the target is
+    /// refused: userinfo, or the SSRF pre-resolve check.
+    fn next_fallback_hop(&self, resp: &HttpResponse) -> Result<Option<String>> {
+        if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(None);
+        }
+        let Some(location) = resp
+            .headers
+            .get(wreq::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Ok(None);
+        };
+        let Some(next) = url::Url::parse(&resp.url)
+            .ok()
+            .and_then(|base| base.join(location).ok())
+        else {
+            return Ok(None);
+        };
+        if !matches!(next.scheme(), "http" | "https")
+            || next
+                .host_str()
+                .is_some_and(|h| crate::tor::crosses_onion_boundary(h, false))
+        {
+            return Ok(None);
+        }
+        if crate::tls_fallback::url_has_userinfo(next.as_str()) {
+            return Err(HttpError::InvalidUrl(
+                "a redirect to a URL with credentials is not followed over the TLS fallback".into(),
+            ));
+        }
+        crate::middleware_ssrf::validate_url_with(
+            next.as_str(),
+            self.tor.is_some(),
+            self.lookup.as_ref(),
+        )?;
+        Ok(Some(next.to_string()))
     }
 
     /// Send a `.onion` request through the Tor client, and only it. The
@@ -518,6 +682,8 @@ pub(crate) fn onion_boundary_redirect(req: &Request, resp: &HttpResponse) -> Opt
         body,
         proxy: req.proxy.clone(),
         authenticated: req.authenticated,
+        tls_fallback: req.tls_fallback,
+        tls_fallback_spent: std::sync::Arc::clone(&req.tls_fallback_spent),
     })
 }
 
@@ -599,6 +765,8 @@ mod tests {
                     body: None,
                     proxy: Some(proxy.into()),
                     authenticated: false,
+                    tls_fallback: false,
+                    tls_fallback_spent: Default::default(),
                 })
                 .await
                 .expect_err("private proxy must be refused");
@@ -664,6 +832,8 @@ mod tests {
                 body: None,
                 proxy: None,
                 authenticated: false,
+                tls_fallback: false,
+                tls_fallback_spent: Default::default(),
             }))
             .await;
             let msg = result
@@ -720,6 +890,8 @@ mod tests {
                 body: None,
                 proxy: Some(proxy.into()),
                 authenticated: false,
+                tls_fallback: false,
+                tls_fallback_spent: Default::default(),
             }))
             .await;
             let msg = result
@@ -766,6 +938,8 @@ mod tests {
             body: None,
             proxy: Some("http://USERTOK:S3CRETPW@127.0.0.1:59871".into()),
             authenticated: false,
+            tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         }))
         .await;
         unsafe { std::env::remove_var(crate::middleware_ssrf::PROXY_ALLOWLIST_ENV) };
@@ -943,6 +1117,8 @@ mod tests {
                 body: None,
                 proxy: Some(format!("socks5://127.0.0.1:{proxy_port}")),
                 authenticated: false,
+                tls_fallback: false,
+                tls_fallback_spent: Default::default(),
             }))
             .await;
             let err = result.expect_err("a socks5 proxy must be refused, not dialled or dropped");
@@ -1037,6 +1213,8 @@ mod tests {
                     body: None,
                     proxy: Some(format!("socks5://127.0.0.1:{proxy_port}")),
                     authenticated: false,
+                    tls_fallback: false,
+                    tls_fallback_spent: Default::default(),
                 })
                 .await;
             assert_eq!(

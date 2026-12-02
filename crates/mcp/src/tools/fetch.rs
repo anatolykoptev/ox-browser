@@ -48,6 +48,14 @@ pub struct FetchInput {
     /// the canonical name.
     #[serde(default, alias = "timeout_secs")]
     pub timeout: Option<u64>,
+    /// Set true to refuse a page whose TLS certificate fails verification
+    /// (unknown or removed root, expired, hostname mismatch, self-signed).
+    /// Default false: a credential-free GET/HEAD is retried once without
+    /// verification and the result carries `tls_verified: false` plus
+    /// `tls_unverified_reason`. A call with a body or a non-read method is
+    /// always strict.
+    #[serde(default)]
+    pub tls_strict: bool,
 }
 
 /// Input parameters for the `fetch_smart` tool.
@@ -66,6 +74,10 @@ fn default_true() -> bool {
 
 #[derive(Serialize)]
 struct FetchResult {
+    /// `tls_verified: false` + `tls_unverified_reason` when the public-read TLS
+    /// fallback served this over an unverified connection; absent otherwise.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    tls: Option<ox_http::TlsUnverified>,
     status: u16,
     headers: HashMap<String, String>,
     body: String,
@@ -115,7 +127,9 @@ impl OxMcpServer {
         let elapsed = || start.elapsed().as_millis() as u64;
         // ox-browser#177 / SEC-CR-018: `client_for` stamps the gate's
         // `ok_secret` decision — `auth` is marker-derived, not a bool.
-        let http = self.client_for(auth);
+        // Public-read TLS fallback: explicit opt-in on the stamped client unless
+        // the caller set `tls_strict` (MCP `fetch` sends no custom headers).
+        let http = self.client_for(auth).with_tls_fallback(!input.tls_strict);
 
         // Resolve method: default to POST when a body is supplied (curl
         // --data convention), GET otherwise.
@@ -144,6 +158,7 @@ impl OxMcpServer {
                 error: Some("body is not allowed with method GET".into()),
                 quality: None,
                 rate_limited: None,
+                tls: None,
             };
             let json =
                 serde_json::to_string(&result).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
@@ -199,6 +214,7 @@ impl OxMcpServer {
                     .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_owned())))
                     .collect();
                 let result = FetchResult {
+                    tls: resp.tls_unverified(),
                     status: resp.status,
                     headers,
                     body: resp.body,
@@ -231,6 +247,7 @@ impl OxMcpServer {
                     ),
                     quality: None,
                     rate_limited: refusal,
+                    tls: None,
                 };
                 let json = serde_json::to_string(&result)
                     .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
@@ -249,6 +266,7 @@ impl OxMcpServer {
                     error: Some(format!("deadline exceeded ({secs}s per-call bound)")),
                     quality: None,
                     rate_limited: None,
+                    tls: None,
                 };
                 let json = serde_json::to_string(&result)
                     .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));

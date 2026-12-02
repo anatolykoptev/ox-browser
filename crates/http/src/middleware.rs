@@ -30,9 +30,28 @@ pub struct Request {
     /// `OX_MCP_TOKEN` bearer callers leave it false — fail closed
     /// (ox-browser#177). Set only from the gate marker; never infer it.
     pub authenticated: bool,
+    /// Explicit opt-in to the public-read TLS fallback
+    /// ([`crate::tls_fallback`]): on a certificate-verification failure the
+    /// terminal handler may retry ONCE over an unverified connection. `false`
+    /// (the `Default`) is strict — a request built anywhere without going
+    /// through [`crate::HttpClient::with_tls_fallback`] never skips
+    /// verification. The handler additionally refuses the fallback for any
+    /// request that carries credentials, a body or a proxy.
+    pub tls_fallback: bool,
+    /// Fallback budget of this LOGICAL request. Clones (the retry and solver
+    /// middlewares re-send clones) share it, so at most one unverified
+    /// fallback is taken however many times the request is re-sent.
+    pub tls_fallback_spent: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Request {
+    /// Take this logical request's single TLS-fallback budget. `true` once.
+    pub fn claim_tls_fallback(&self) -> bool {
+        !self
+            .tls_fallback_spent
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Look up the first header value matching `name` (case-insensitive).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -114,6 +133,7 @@ mod tests {
                 url: req.url.clone(),
                 headers: HeaderMap::new(),
                 body: req.url,
+                tls_unverified_reason: None,
             })
         }
     }
@@ -129,6 +149,8 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 200);
@@ -175,6 +197,8 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 200);
@@ -219,6 +243,8 @@ mod tests {
             body: None,
             proxy: None,
             authenticated: false,
+            tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         assert_eq!(req.header("content-type"), Some("text/html"));
         assert_eq!(req.header("USER-AGENT"), Some("test-ua"));

@@ -110,6 +110,14 @@ a headless Chrome service, so keep both values out of logs and images.
 - Default call timeout for `.onion` is 60 s (circuit build) unless the caller sets `timeout`.
 - Metrics: `oxbrowser_tor_requests_total`, `oxbrowser_onion_refused_total`.
 
+### Pages with a bad certificate
+
+A public page is not refused over its certificate. `/fetch`, `/read`, `/crawl` and their MCP tools (`fetch`, `read`, `crawl`) retry **once** with certificate verification off when the verified attempt fails verification (unknown or removed root, expired, hostname mismatch, self-signed). The result carries `tls_verified: false` and `tls_unverified_reason` (`self_signed`, `unknown_issuer`, `expired`, `not_yet_valid`, `hostname_mismatch`, `other`); a verified result has neither field. Each fallback logs one `WARN` with the host and reason and bumps `oxbrowser_tls_unverified_fallback_total{reason}`.
+
+- **Strict is the default.** The fallback is an explicit opt-in on the public-read client. It never applies to a request that carries a `Cookie`, `Authorization` or `Proxy-Authorization` header (the solver's cookie-cache re-send included), has a body or a method other than GET/HEAD, goes through any proxy (static, pool, residential or per-request), or sends a caller header outside a small public set (`accept*`, `user-agent`, `referer`, `cache-control`, `pragma`, `range`, `if-*`, `dnt`). The CF solvers, the Chrome renderer, webhooks and every other service call keep their own strict clients. `/fetch-smart`, `/readability`, `/analyze`, `/security` and `/site-audit` stay strict.
+- **SSRF protection is unchanged.** The unverified client uses the same connect-time resolver guard and redirect validation, has no proxy and no cookie jar.
+- **`tls_strict: true`** (request field on `/fetch`, `/read`, `/crawl` and the MCP `fetch`, `read`, `crawl` tools) turns the fallback off for that call: a page that fails verification is then an error.
+
 ### Reading HTML you already have
 
 `POST /read` accepts an optional `html` string. The page is then **not fetched**: `url` is required but is used only as the base URL and for metadata, and extraction runs on the supplied bytes through a code path that holds no HTTP client, site handler, Chrome renderer or solver. This is HTTP-only: the MCP `read` tool does not support `html` (the MCP transport buffers and can log whole requests), and a call that sends it is rejected with an invalid-arguments error (never ignored, which would fetch `url`).
