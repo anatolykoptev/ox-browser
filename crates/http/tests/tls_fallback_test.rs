@@ -409,6 +409,13 @@ async fn redirect_from_the_fallback_client_is_still_ssrf_checked() {
         res.is_err(),
         "redirect into a blocked target must fail: {res:?}"
     );
+    // The fallback client DID reach the redirector (its 302 is what it then
+    // refused to follow); without the fallback nothing connects at all.
+    assert_eq!(
+        redirector.hits.load(Ordering::SeqCst),
+        1,
+        "the fallback client never connected"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await; // let a stray connection land
     assert_eq!(
         target.hits.load(Ordering::SeqCst),

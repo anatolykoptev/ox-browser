@@ -97,6 +97,10 @@ mod onion_refusal_tests;
 #[path = "rate_limited_tests.rs"]
 mod rate_limited_tests;
 
+#[cfg(test)]
+#[path = "tls_stamp_tests.rs"]
+mod tls_stamp_tests;
+
 #[tool_router]
 impl OxMcpServer {
     #[tool(

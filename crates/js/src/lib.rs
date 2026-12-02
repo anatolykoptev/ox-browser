@@ -189,6 +189,9 @@ mod auth_relay_tests;
 mod onion_refusal_tests;
 
 #[cfg(test)]
+mod tls_stamp_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
