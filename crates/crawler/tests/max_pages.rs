@@ -116,6 +116,7 @@ async fn crawl(site: &str, max_pages: usize, concurrency: usize) -> Vec<CrawlRes
         concurrency,
         delay_ms: 0,
         respect_robots: false,
+        discovery: "bfs".into(),
         scope: CrawlScope::SameHost,
         ..CrawlConfig::default()
     };

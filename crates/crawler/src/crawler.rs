@@ -125,6 +125,46 @@ impl PageSlots {
                 committed: false,
             })
     }
+
+    /// Reserve a slot, or say whether the budget is spent for good.
+    ///
+    /// `idle` reports that no fetch is in flight. It is sampled only after a
+    /// failed reservation, and a worker frees its slot before its permit, so a
+    /// worker can free a slot between the two. Once `idle` is true every
+    /// release has landed and the slot count is final: reserve once more
+    /// before declaring the budget spent.
+    fn reserve_or_settle(self: &Arc<Self>, idle: impl FnOnce() -> bool) -> SlotOutcome {
+        if let Some(slot) = self.try_reserve() {
+            return SlotOutcome::Reserved(slot);
+        }
+        if !idle() {
+            return SlotOutcome::Wait;
+        }
+        match self.try_reserve() {
+            Some(slot) => SlotOutcome::Reserved(slot),
+            None => SlotOutcome::Full,
+        }
+    }
+}
+
+/// True once nothing is in flight and nothing is queued.
+///
+/// `idle` is sampled BEFORE `queue_empty`: a worker enqueues the links it
+/// found before it finishes, so after `idle` is true the queue is final.
+/// Reading them the other way round can see an empty queue, then a worker
+/// enqueue and finish, then idle, and end the crawl with URLs still queued.
+fn crawl_drained(idle: impl FnOnce() -> bool, queue_empty: impl FnOnce() -> bool) -> bool {
+    idle() && queue_empty()
+}
+
+/// Result of [`PageSlots::reserve_or_settle`].
+enum SlotOutcome {
+    /// A slot was reserved.
+    Reserved(PageSlot),
+    /// All slots are taken and fetches are still in flight: one may free its slot.
+    Wait,
+    /// All slots are held by successful pages and nothing is in flight.
+    Full,
 }
 
 /// One reserved slot. Dropping it without [`PageSlot::commit`] (failed or
@@ -215,13 +255,16 @@ async fn run_crawl(
         // Reserve a page slot BEFORE spawning, so successful pages plus pages
         // in flight never exceed max_pages. A full budget with fetches still in
         // flight is not final: a failed or duplicate page gives its slot back.
-        let Some(slot) = slots.try_reserve() else {
-            if sem.available_permits() == config.concurrency {
+        let slot = match slots.reserve_or_settle(|| sem.available_permits() == config.concurrency) {
+            SlotOutcome::Reserved(slot) => slot,
+            SlotOutcome::Full => {
                 tracing::info!("reached max_pages: {}", config.max_pages);
                 break;
             }
-            tokio::time::sleep(SLOT_WAIT).await;
-            continue;
+            SlotOutcome::Wait => {
+                tokio::time::sleep(SLOT_WAIT).await;
+                continue;
+            }
         };
 
         // Get next URL (an empty frontier drops `slot` on `continue`)
@@ -235,7 +278,10 @@ async fn run_crawl(
             None => {
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 let f = frontier.lock().await;
-                if f.is_empty() && sem.available_permits() == config.concurrency {
+                if crawl_drained(
+                    || sem.available_permits() == config.concurrency,
+                    || f.is_empty(),
+                ) {
                     break;
                 }
                 continue;
@@ -605,6 +651,64 @@ async fn process_page(
 mod tests {
     use super::*;
     use crate::budget::Budget;
+
+    #[test]
+    fn slot_freed_between_failed_reserve_and_idle_check_is_not_lost() {
+        let slots = Arc::new(PageSlots::new(1));
+        let mut worker_slot = slots.try_reserve();
+        assert!(worker_slot.is_some(), "the worker takes the only slot");
+        // The worker's page fails right after the scheduler's reservation
+        // failed: its slot and permit are released before the idle check.
+        let outcome = slots.reserve_or_settle(|| {
+            worker_slot.take();
+            true
+        });
+        assert!(
+            matches!(outcome, SlotOutcome::Reserved(_)),
+            "a slot freed before the idle check must be reserved, not reported as a spent budget"
+        );
+    }
+
+    #[test]
+    fn budget_is_spent_when_idle_and_every_slot_is_a_success() {
+        let slots = Arc::new(PageSlots::new(1));
+        slots.try_reserve().expect("slot").commit();
+        assert!(matches!(
+            slots.reserve_or_settle(|| true),
+            SlotOutcome::Full
+        ));
+    }
+
+    #[test]
+    fn full_budget_with_fetches_in_flight_waits() {
+        let slots = Arc::new(PageSlots::new(1));
+        let _worker_slot = slots.try_reserve();
+        assert!(matches!(
+            slots.reserve_or_settle(|| false),
+            SlotOutcome::Wait
+        ));
+    }
+
+    #[test]
+    fn url_queued_by_the_last_worker_keeps_the_crawl_alive() {
+        let queue_empty = std::cell::Cell::new(true);
+        // The last worker queues the links it found and finishes between the
+        // scheduler's two reads.
+        let drained = crawl_drained(
+            || {
+                queue_empty.set(false);
+                true
+            },
+            || queue_empty.get(),
+        );
+        assert!(!drained, "a queued URL must not be dropped at idle");
+    }
+
+    #[test]
+    fn crawl_drained_when_idle_and_queue_empty() {
+        assert!(crawl_drained(|| true, || true));
+        assert!(!crawl_drained(|| false, || true));
+    }
 
     #[test]
     fn crawler_creates() {
