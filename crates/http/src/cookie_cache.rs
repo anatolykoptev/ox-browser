@@ -364,6 +364,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn spawn_eviction_task_drops_expired_after_ttl() {
         let cache = Arc::new(CookieCache::with_max_size(Duration::from_millis(0), 100));
         cache.put("a.com", make_solution("UA"));
