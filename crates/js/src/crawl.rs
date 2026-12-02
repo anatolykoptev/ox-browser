@@ -28,6 +28,7 @@ pub struct CrawlRequest {
     pub include_markdown: Option<bool>,
     #[serde(default)]
     pub budget: Option<HashMap<String, usize>>,
+    /// "bfs", "sitemap" or "hybrid"; omitted means "hybrid".
     #[serde(default)]
     pub discovery: Option<String>,
     #[serde(default)]
@@ -93,7 +94,7 @@ pub async fn crawl(
         scope,
         include_markdown,
         budget: req.budget.unwrap_or_default(),
-        discovery: req.discovery.unwrap_or_else(|| "bfs".into()),
+        discovery: CrawlConfig::resolve_discovery(req.discovery),
         sitemap_url: req.sitemap_url,
         sitemap_filter: req.sitemap_filter.unwrap_or_default(),
         sitemap_since: req.sitemap_since,

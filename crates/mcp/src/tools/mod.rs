@@ -205,7 +205,7 @@ impl OxMcpServer {
 
     #[tool(
         name = "crawl",
-        description = "Site crawler with BFS, sitemap, or hybrid discovery. Starts from seed URL, discovers pages via links or sitemap.xml. Respects robots.txt, deduplicates URLs and content, converts HTML to markdown. Supports sitemap filtering, date-based filtering, and file output."
+        description = "Site crawler with hybrid (default), sitemap, or BFS discovery. Starts from seed URL, discovers pages via sitemap.xml and links (hybrid), sitemap.xml only, or links only (discovery: bfs). Respects robots.txt, deduplicates URLs and content, converts HTML to markdown. Supports sitemap filtering, date-based filtering, and file output."
     )]
     async fn crawl(
         &self,

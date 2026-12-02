@@ -32,7 +32,7 @@ pub struct CrawlInput {
     /// Include markdown content in results. Default: true.
     #[serde(default)]
     pub include_markdown: Option<bool>,
-    /// Discovery mode: "bfs" (default), "sitemap", or "hybrid".
+    /// Discovery mode: "bfs", "sitemap", or "hybrid" (default).
     #[serde(default)]
     pub discovery: Option<String>,
     /// Explicit sitemap URL. Auto-discovers if not set.
@@ -129,7 +129,7 @@ impl OxMcpServer {
             max_pages: input.max_pages,
             scope,
             include_markdown: input.include_markdown.unwrap_or(true),
-            discovery: input.discovery.unwrap_or_else(|| "bfs".into()),
+            discovery: CrawlConfig::resolve_discovery(input.discovery),
             sitemap_url: input.sitemap_url,
             sitemap_filter: input.sitemap_filter.unwrap_or_default(),
             sitemap_since: input.sitemap_since,

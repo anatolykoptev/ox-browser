@@ -300,7 +300,7 @@ Phase 5 crawler design (design notes kept privately).
 
 ### Phase 5.3: Sitemap Discovery ✅
 
-- [x] Three discovery modes: `bfs` (default), `sitemap`, `hybrid`
+- [x] Three discovery modes: `bfs`, `sitemap`, `hybrid` (default)
 - [x] Sitemap XML parsing: urlset + sitemap index (recursive)
 - [x] Gzip-compressed sitemaps (flate2, magic byte detection)
 - [x] Sitemap filters: `sitemap_filter` (name substring), `sitemap_since` (lastmod date)
