@@ -114,6 +114,7 @@ async fn solves_js_challenge_and_retries() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -164,6 +165,7 @@ async fn post_solve_rechallenge_is_counted() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(
@@ -209,6 +211,7 @@ async fn uses_cached_cookies() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let resp = handler.handle(req).await.unwrap();
     assert!(resp.body.contains("cf_clearance=cached-tok"));
@@ -243,6 +246,7 @@ async fn block_not_solvable() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(matches!(
@@ -269,6 +273,7 @@ async fn passes_through_normal_requests() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -345,6 +350,7 @@ async fn negcache_short_circuits_after_repeated_failures() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     // Fire the same URL 6×. Without the guard, the provider would be hit 6×.
@@ -403,6 +409,7 @@ async fn returns_body_from_solver_directly() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -476,6 +483,7 @@ async fn stale_cached_solution_is_evicted_and_resolved() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -636,6 +644,7 @@ async fn negcache_blocked_domain_fails_before_first_send() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(
@@ -693,6 +702,7 @@ async fn inferred_challenge_on_post_returns_original_response() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 403);
@@ -774,6 +784,7 @@ async fn stale_eviction_survives_solve_failure() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(
@@ -901,6 +912,7 @@ async fn body_from_solver_not_served_for_post() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let resp = handler.handle(req).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -966,6 +978,7 @@ async fn solver_sees_request_authenticated_flag() {
             proxy: None,
             authenticated,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let _ = handler.handle(req).await;
         assert_eq!(
@@ -1043,6 +1056,7 @@ async fn anonymous_solve_failures_do_not_block_authenticated() {
         proxy: None,
         authenticated,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     // Three anonymous failures trip the anonymous cohort's cooldown.

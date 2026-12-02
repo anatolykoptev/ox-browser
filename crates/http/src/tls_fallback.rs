@@ -105,28 +105,52 @@ pub fn record_fallback(url: &str, reason: CertFailure) {
     );
 }
 
+/// BoringSSL `ERR_LIB_SSL`.
+const ERR_LIB_SSL: i32 = 16;
+/// BoringSSL `SSL_R_CERTIFICATE_VERIFY_FAILED`.
+const SSL_R_CERTIFICATE_VERIFY_FAILED: i32 = 125;
+
 /// Did this attempt fail BoringSSL's certificate verification? `false` for any
 /// other error (a handshake that fails for another reason, a timeout, a refused
 /// connection) — those never trigger the fallback.
 ///
-/// BoringSSL reports a verification failure as the error-stack reason
-/// `CERTIFICATE_VERIFY_FAILED`; the specific X.509 verdict (self-signed,
-/// expired, …) is not part of wreq's error, so the reason shown to the caller
-/// comes from [`classify_peer`] instead.
+/// Typed: the source chain is searched for a `btls::ssl::Error` whose error
+/// stack holds `SSL_R_CERTIFICATE_VERIFY_FAILED`. Nothing is matched against
+/// formatted text, because wreq's `Display`/`Debug` embed the caller's URL and
+/// a URL containing the marker words must not qualify. The specific X.509
+/// verdict is not part of the error, so the reason shown to the caller comes
+/// from [`classify_peer`].
 pub fn is_cert_verify_failure(err: &wreq::Error) -> bool {
-    let mut text = format!("{err:?}");
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
-        text.push_str(&e.to_string());
+        if is_verify_failure(e) {
+            return true;
+        }
         cur = e.source();
     }
-    verify_failure_in(&text)
+    false
 }
 
-/// The text half of [`is_cert_verify_failure`].
-fn verify_failure_in(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("certificate_verify_failed") || lower.contains("certificate verify failed")
+fn is_verify_failure(e: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(ssl) = e.downcast_ref::<btls::ssl::Error>() {
+        return ssl.ssl_error().is_some_and(|stack| {
+            stack.errors().iter().any(|x| {
+                x.library_code() == ERR_LIB_SSL
+                    && x.reason_code() == SSL_R_CERTIFICATE_VERIFY_FAILED
+            })
+        });
+    }
+    // `io::Error::source` skips a custom inner error; look at it directly.
+    e.downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .is_some_and(|inner| is_verify_failure(inner))
+}
+
+/// `true` when the URL carries userinfo (`user:pass@`). wreq turns it into a
+/// Basic `Authorization` header, so such a request is credentialed even with
+/// an empty header list and must never ride the fallback.
+pub fn url_has_userinfo(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
 }
 
 /// Name why the certificate the server presented would not have verified, from
@@ -223,6 +247,7 @@ pub fn eligible(req: &Request) -> bool {
         && req.body.is_none()
         && matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
         && !CREDENTIAL_HEADERS.iter().any(|h| req.has_header(h))
+        && !url_has_userinfo(&req.url)
 }
 
 #[cfg(test)]
@@ -236,16 +261,6 @@ mod tests {
             tls_fallback: true,
             ..Request::default()
         }
-    }
-
-    #[test]
-    fn verify_failure_text_matches_only_verification_failures() {
-        assert!(verify_failure_in(
-            "error:0A000086:SSL routines::CERTIFICATE_VERIFY_FAILED:handshake.cc:298"
-        ));
-        assert!(verify_failure_in("certificate verify failed"));
-        assert!(!verify_failure_in("SSLV3_ALERT_HANDSHAKE_FAILURE"));
-        assert!(!verify_failure_in("connection refused"));
     }
 
     #[test]
@@ -280,6 +295,8 @@ mod tests {
         let mut post = read("https://a.example/");
         post.method = "POST".into();
         assert!(!eligible(&post));
+        let creds = read("https://user:pass@a.example/");
+        assert!(!eligible(&creds), "URL userinfo is a credential");
         let mut body = read("https://a.example/");
         body.body = Some(b"x".to_vec());
         assert!(!eligible(&body));

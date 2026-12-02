@@ -95,6 +95,7 @@ async fn do_graphql_get(
         authenticated: false,
         // Credentialed API client: strict TLS, never the public-read fallback.
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     let resp = crate::tw_http::twitter_http()
@@ -142,6 +143,7 @@ async fn activate_guest_token() -> Result<String, String> {
         authenticated: false,
         // Credentialed API client: strict TLS, never the public-read fallback.
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     let resp = crate::tw_http::twitter_http()

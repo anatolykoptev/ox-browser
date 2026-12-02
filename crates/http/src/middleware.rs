@@ -38,9 +38,20 @@ pub struct Request {
     /// verification. The handler additionally refuses the fallback for any
     /// request that carries credentials, a body or a proxy.
     pub tls_fallback: bool,
+    /// Fallback budget of this LOGICAL request. Clones (the retry and solver
+    /// middlewares re-send clones) share it, so at most one unverified
+    /// fallback is taken however many times the request is re-sent.
+    pub tls_fallback_spent: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Request {
+    /// Take this logical request's single TLS-fallback budget. `true` once.
+    pub fn claim_tls_fallback(&self) -> bool {
+        !self
+            .tls_fallback_spent
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Look up the first header value matching `name` (case-insensitive).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -139,6 +150,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 200);
@@ -186,6 +198,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 200);
@@ -231,6 +244,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         assert_eq!(req.header("content-type"), Some("text/html"));
         assert_eq!(req.header("USER-AGENT"), Some("test-ua"));

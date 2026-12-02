@@ -304,6 +304,7 @@ async fn retry_middleware_does_not_retry_cloudflare_error() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let err = handler.handle(req).await.unwrap_err();
     assert!(
@@ -357,6 +358,7 @@ async fn persistent_cf_block_surfaces_immediately() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let err = handler.handle(req).await.unwrap_err();
     match err {
@@ -395,6 +397,7 @@ async fn middleware_propagates_inner_error() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
     let err = handler.handle(req).await.unwrap_err();
     match err {

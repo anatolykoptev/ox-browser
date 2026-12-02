@@ -197,6 +197,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 403, "original response status passes through");
@@ -225,6 +226,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -249,6 +251,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -273,6 +276,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let result = handler.handle(req).await;
@@ -298,6 +302,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -322,6 +327,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -356,6 +362,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -389,6 +396,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -432,6 +440,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 500);
@@ -461,6 +470,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -490,6 +500,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();
@@ -515,6 +526,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
 
         let resp = handler.handle(req).await.unwrap();

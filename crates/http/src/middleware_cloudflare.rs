@@ -93,6 +93,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let err = handler.handle(req).await.unwrap_err();
         match err {
@@ -120,6 +121,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 200);
@@ -141,6 +143,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         };
         let resp = handler.handle(req).await.unwrap();
         assert_eq!(resp.status, 503);

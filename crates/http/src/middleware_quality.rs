@@ -182,6 +182,7 @@ mod tests {
             proxy: None,
             authenticated: false,
             tls_fallback: false,
+            tls_fallback_spent: Default::default(),
         }
     }
 

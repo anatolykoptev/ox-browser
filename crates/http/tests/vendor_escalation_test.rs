@@ -142,6 +142,7 @@ fn get(url: &str) -> Request {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     }
 }
 

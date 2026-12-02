@@ -50,6 +50,9 @@ regex = "1"
 # rustls; no signature algorithms are enabled — nothing here verifies a chain.
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 rustls-pki-types = "1"
+# Typed check for BoringSSL's CERTIFICATE_VERIFY_FAILED in a wreq error chain
+# (the patched fork wreq already builds against).
+btls = "0.5"
 once_cell = "1"
 flate2 = "1"
 

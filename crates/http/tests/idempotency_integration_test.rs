@@ -134,6 +134,7 @@ async fn post_behind_inferred_challenge_processed_once() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -226,6 +227,7 @@ async fn get_behind_inferred_challenge_is_solved_and_resent() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -303,6 +305,7 @@ async fn post_behind_genuine_cf_is_solved_and_resent() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -378,6 +381,7 @@ async fn residential_proxy_does_not_resend_post_behind_inferred() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     let resp = handler.handle(req).await.unwrap();
@@ -444,6 +448,7 @@ async fn post_on_500_through_full_chain_returns_body() {
         proxy: None,
         authenticated: false,
         tls_fallback: false,
+        tls_fallback_spent: Default::default(),
     };
 
     let resp = handler.handle(req).await.unwrap();

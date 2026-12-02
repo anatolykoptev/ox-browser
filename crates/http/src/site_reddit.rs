@@ -71,7 +71,9 @@ pub async fn try_reddit_json(
         meta: crate::content::ArticleMeta::default(),
         extraction_note: None,
     };
-    Some(build_output(ext, params, "reddit-json", elapsed(start)))
+    let mut output = build_output(ext, params, "reddit-json", elapsed(start));
+    output.tls = resp.tls_unverified();
+    Some(output)
 }
 
 /// Parse subreddit listing (r/rust, r/rust/hot, etc.)
@@ -195,6 +197,50 @@ mod tests {
         assert_eq!(
             json_url,
             "https://old.reddit.com/r/rust/comments/abc123/my_post.json?limit=25&raw_json=1"
+        );
+    }
+
+    /// A listing served over the public-read TLS fallback keeps its marker.
+    #[tokio::test]
+    async fn reddit_output_keeps_the_unverified_marker() {
+        use crate::{Handler, HttpConfig, HttpResponse, Request};
+
+        struct Marked;
+        #[async_trait::async_trait]
+        impl Handler for Marked {
+            async fn handle(&self, req: Request) -> crate::Result<HttpResponse> {
+                Ok(HttpResponse {
+                    status: 200,
+                    url: req.url,
+                    headers: Default::default(),
+                    body: r#"{"data":{"children":[{"data":{"title":"T","score":1,"author":"a","subreddit":"rust"}}]}}"#.into(),
+                    tls_unverified_reason: Some("expired".into()),
+                })
+            }
+        }
+        let http = HttpClient::with_chain(
+            std::sync::Arc::new(Marked),
+            HttpConfig {
+                retry: None,
+                cloudflare_detect: false,
+                quality_check: false,
+                ..HttpConfig::default()
+            },
+        );
+        let params = ReadParams {
+            url: "https://www.reddit.com/r/rust/".into(),
+            format: "text".into(),
+            max_length: 0,
+            timeout: None,
+            html: None,
+            tls_strict: false,
+        };
+        let out = try_reddit_json(&http, &params, ContentFormat::Text, Instant::now())
+            .await
+            .expect("reddit output");
+        assert_eq!(
+            out.tls,
+            Some(crate::tls_fallback::TlsUnverified::new("expired"))
         );
     }
 }
