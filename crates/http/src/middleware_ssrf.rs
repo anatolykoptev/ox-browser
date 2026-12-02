@@ -821,6 +821,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn allowlist_unset_does_not_match() {
         // SAFETY: single-threaded test, no other test reads the same var concurrently.
         unsafe {
@@ -836,6 +837,7 @@ pub(crate) mod tests {
     // validate_allowlist, and asserts the outcome before the next sub-case.
 
     #[test]
+    #[serial_test::serial]
     fn validate_allowlist_rejects_private_loopback_linklocal_metadata() {
         unsafe {
             // Cloud metadata IP (169.254.169.254) — the primary finding.
@@ -908,6 +910,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn validate_allowlist_rejects_unparseable_entries() {
         unsafe {
             // No port — not a valid host:port.
@@ -931,6 +934,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn validate_allowlist_accepts_valid_public_entries() {
         unsafe {
             // Single valid public IP.
@@ -956,6 +960,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn validate_allowlist_unset_returns_zero() {
         unsafe {
             std::env::remove_var("OX_HTTP_PRIVATE_ALLOWLIST");
@@ -980,6 +985,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn validate_allowlist_rejects_hostname_resolving_to_private() {
         unsafe {
             // `localhost` resolves to 127.0.0.1 on any standard Linux host —
@@ -998,6 +1004,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn validate_allowlist_rejects_mixed_valid_and_private() {
         unsafe {
             // A valid public entry followed by a private one — the first
