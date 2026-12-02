@@ -191,7 +191,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use serial_test::serial;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     /// Start a raw HTTP/1.1 server that sends a fixed response. The caller
@@ -209,12 +209,21 @@ mod tests {
                     Ok(s) => s,
                     Err(_) => break,
                 };
-                // Read and discard the request (just enough to clear the
-                // socket buffer — wreq sends a GET with headers).
+                // Read and discard the whole request head (up to the blank
+                // line). Answering after the first partial read races the
+                // client mid-write: it then sees a response it has not yet
+                // finished asking for and aborts with `UnexpectedMessage`.
                 let mut buf = vec![0u8; 4096];
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), sock.readable()).await;
-                let _ = sock.try_read(&mut buf);
+                let mut head = Vec::new();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                })
+                .await;
                 let _ = sock.write_all(&raw_response).await;
                 let _ = sock.shutdown().await;
             }
