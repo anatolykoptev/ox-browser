@@ -94,6 +94,63 @@ impl Crawler {
     }
 }
 
+/// How long the crawl loop waits for an in-flight fetch to settle while every
+/// page slot is taken.
+const SLOT_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The `max_pages` budget: slots held by successful pages plus fetches in
+/// flight. Counting a page only when it finishes lets a crawl overshoot by up
+/// to `concurrency - 1` pages, so the loop reserves a slot per spawned fetch.
+struct PageSlots {
+    max: usize,
+    taken: std::sync::atomic::AtomicUsize,
+}
+
+impl PageSlots {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            taken: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Reserve one slot, or `None` when all `max` are taken.
+    fn try_reserve(self: &Arc<Self>) -> Option<PageSlot> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.taken
+            .fetch_update(AcqRel, Acquire, |n| (n < self.max).then_some(n + 1))
+            .ok()
+            .map(|_| PageSlot {
+                slots: Arc::clone(self),
+                committed: false,
+            })
+    }
+}
+
+/// One reserved slot. Dropping it without [`PageSlot::commit`] (failed or
+/// duplicate page, dropped receiver, panic) gives the slot back.
+struct PageSlot {
+    slots: Arc<PageSlots>,
+    committed: bool,
+}
+
+impl PageSlot {
+    /// The page succeeded: keep the slot for good.
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PageSlot {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.slots
+                .taken
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // crawl entry-point wiring independent config inputs
 async fn run_crawl(
     seed: String,
@@ -111,7 +168,7 @@ async fn run_crawl(
     let content_dedup = Arc::new(Mutex::new(ContentDedup::with_capacity(frontier_cap)));
     let robots = Arc::new(Mutex::new(RobotsCache::new("ox-browser")));
     let budget = Arc::new(Mutex::new(Budget::new(config.budget.clone())));
-    let pages_crawled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slots = Arc::new(PageSlots::new(config.max_pages));
     let sem = Arc::new(Semaphore::new(config.concurrency));
 
     // Seed the frontier (skip in sitemap-only mode when we have sitemap entries)
@@ -155,14 +212,19 @@ async fn run_crawl(
             break;
         }
 
-        // Check page limit
-        let crawled = pages_crawled.load(std::sync::atomic::Ordering::Relaxed);
-        if crawled >= config.max_pages {
-            tracing::info!("reached max_pages: {}", config.max_pages);
-            break;
-        }
+        // Reserve a page slot BEFORE spawning, so successful pages plus pages
+        // in flight never exceed max_pages. A full budget with fetches still in
+        // flight is not final: a failed or duplicate page gives its slot back.
+        let Some(slot) = slots.try_reserve() else {
+            if sem.available_permits() == config.concurrency {
+                tracing::info!("reached max_pages: {}", config.max_pages);
+                break;
+            }
+            tokio::time::sleep(SLOT_WAIT).await;
+            continue;
+        };
 
-        // Get next URL
+        // Get next URL (an empty frontier drops `slot` on `continue`)
         let entry = {
             let mut f = frontier.lock().await;
             f.pop()
@@ -191,15 +253,17 @@ async fn run_crawl(
         let budget = Arc::clone(&budget);
         let seed_url = seed_url.clone();
         let task_config = config.clone();
-        let pages_crawled = Arc::clone(&pages_crawled);
         let entry_source = entry.source.clone();
         let output_dir_clone = output_dir.clone();
         let page_counter = Arc::clone(&page_counter);
 
         tokio::spawn(async move {
             let _permit = permit;
+            // Declared after the permit, so it drops first: when the loop sees
+            // every permit free, every slot has already been committed or freed.
+            let slot = slot;
 
-            // Skip work if receiver already dropped.
+            // Skip work if receiver already dropped (`slot` is released on return).
             if tx.is_closed() {
                 return;
             }
@@ -222,13 +286,13 @@ async fn run_crawl(
             )
             .await;
 
-            if let Ok(ref r) = result
-                && r.error.is_none()
-            {
-                pages_crawled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-
+            // Only a successful page keeps its slot; anything else frees it.
             if let Ok(r) = result {
+                if r.error.is_none() {
+                    slot.commit();
+                } else {
+                    drop(slot);
+                }
                 let _ = tx.send(r).await;
             }
         });
