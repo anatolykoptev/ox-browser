@@ -55,6 +55,9 @@ anyhow.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# `#[tokio::test(start_paused = true)]` in config/ratelimit.rs needs tokio's
+# `test-util`; it only built through feature unification from other crates.
+tokio = { workspace = true, features = ["test-util"] }
 # serve.rs tests drive `wowa_auth::capture_one` + solver test helpers; mirror
 # ox-js's dev-dep so `-p ox-browser` builds standalone, not only via
 # workspace feature unification.
