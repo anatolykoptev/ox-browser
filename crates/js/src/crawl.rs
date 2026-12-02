@@ -28,6 +28,7 @@ pub struct CrawlRequest {
     pub include_markdown: Option<bool>,
     #[serde(default)]
     pub budget: Option<HashMap<String, usize>>,
+    /// "bfs", "sitemap" or "hybrid"; omitted means "hybrid".
     #[serde(default)]
     pub discovery: Option<String>,
     #[serde(default)]
@@ -68,15 +69,20 @@ pub struct CrawlSummary {
     pub discovery: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sitemaps_found: Option<usize>,
+    /// Set when hybrid discovery was skipped (e.g. "timeout") and the crawl
+    /// ran on link-following alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_skipped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<String>,
 }
 
-pub async fn crawl(
-    State(state): State<AppState>,
-    auth: InboundAuth,
-    Json(req): Json<CrawlRequest>,
-) -> impl IntoResponse {
+/// Validate a request and build its crawl config. `bound` is the call's
+/// overall deadline; hybrid discovery gets at most half of it.
+fn crawl_config(
+    req: &CrawlRequest,
+    bound: std::time::Duration,
+) -> Result<CrawlConfig, (StatusCode, String)> {
     let scope = match req.scope.as_deref() {
         Some("same_host") => CrawlScope::SameHost,
         Some("same_domain") | None => CrawlScope::SameDomain,
@@ -84,35 +90,39 @@ pub async fn crawl(
             return Err((StatusCode::BAD_REQUEST, format!("unknown scope: {other}")));
         }
     };
-
-    let include_markdown = req.include_markdown.unwrap_or(true);
-
     let config = CrawlConfig {
         max_depth: req.max_depth,
         max_pages: req.max_pages,
         scope,
-        include_markdown,
-        budget: req.budget.unwrap_or_default(),
-        discovery: req.discovery.unwrap_or_else(|| "bfs".into()),
-        sitemap_url: req.sitemap_url,
-        sitemap_filter: req.sitemap_filter.unwrap_or_default(),
-        sitemap_since: req.sitemap_since,
+        include_markdown: req.include_markdown.unwrap_or(true),
+        budget: req.budget.clone().unwrap_or_default(),
+        discovery: CrawlConfig::resolve_discovery(req.discovery.clone()),
+        discovery_timeout: CrawlConfig::discovery_timeout_for(bound),
+        sitemap_url: req.sitemap_url.clone(),
+        sitemap_filter: req.sitemap_filter.clone().unwrap_or_default(),
+        sitemap_since: req.sitemap_since.clone(),
         sitemap_max_depth: req.sitemap_max_depth.unwrap_or(3),
         sitemap_max_files: req.sitemap_max_files.unwrap_or(50),
         save_to_file: req.save_to_file.unwrap_or(false),
         ..Default::default()
     };
-
     match config.discovery.as_str() {
-        "bfs" | "sitemap" | "hybrid" => {}
-        other => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("unknown discovery mode: {other}, expected bfs/sitemap/hybrid"),
-            ));
-        }
+        "bfs" | "sitemap" | "hybrid" => Ok(config),
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("unknown discovery mode: {other}, expected bfs/sitemap/hybrid"),
+        )),
     }
+}
 
+pub async fn crawl(
+    State(state): State<AppState>,
+    auth: InboundAuth,
+    Json(req): Json<CrawlRequest>,
+) -> impl IntoResponse {
+    let bound =
+        ox_http::deadline::resolve_timeout_for(req.timeout, ox_http::deadline::CRAWL_BOUND_SECS);
+    let config = crawl_config(&req, bound)?;
     let discovery_mode = config.discovery.clone();
     // ox-browser#177 / SEC-CR-018: `client_for` stamps the gate's
     // `ok_secret` decision — see `fetch`.
@@ -120,20 +130,16 @@ pub async fn crawl(
     let crawler = Crawler::new(http, config);
     // The SSE stream leaves this handler before the crawl finishes, so only
     // the discovery await can be request-bounded here (issue #147).
-    let (mut rx, discovery, output_dir) = match ox_http::deadline::bounded(
-        ox_http::deadline::resolve_timeout_for(req.timeout, ox_http::deadline::CRAWL_BOUND_SECS),
-        crawler.crawl(&req.url),
-    )
-    .await
-    {
-        ox_http::deadline::CallOutcome::Ok(v) => v,
-        ox_http::deadline::CallOutcome::DeadlineExceeded { secs } => {
-            return Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("deadline exceeded ({secs}s per-call bound)"),
-            ));
-        }
-    };
+    let (mut rx, discovery, output_dir) =
+        match ox_http::deadline::bounded(bound, crawler.crawl(&req.url)).await {
+            ox_http::deadline::CallOutcome::Ok(v) => v,
+            ox_http::deadline::CallOutcome::DeadlineExceeded { secs } => {
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("deadline exceeded ({secs}s per-call bound)"),
+                ));
+            }
+        };
     let start = std::time::Instant::now();
 
     let stream = async_stream::stream! {
@@ -168,6 +174,7 @@ pub async fn crawl(
             elapsed_ms: start.elapsed().as_millis() as u64,
             discovery: if discovery_mode != "bfs" { Some(discovery_mode.clone()) } else { None },
             sitemaps_found: if discovery.sitemaps_found > 0 { Some(discovery.sitemaps_found) } else { None },
+            discovery_skipped: discovery.skipped.clone(),
             output_dir,
         };
         if let Ok(json) = serde_json::to_string(&summary) {
@@ -222,6 +229,7 @@ mod tests {
             elapsed_ms: 5000,
             discovery: None,
             sitemaps_found: None,
+            discovery_skipped: None,
             output_dir: None,
         };
         let json = serde_json::to_value(&summary).unwrap();
@@ -231,6 +239,45 @@ mod tests {
         // Optional fields omitted when None
         assert!(json.get("discovery").is_none());
         assert!(json.get("sitemaps_found").is_none());
+    }
+
+    fn request(json: &str) -> CrawlRequest {
+        serde_json::from_str(json).expect("valid request")
+    }
+
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+    #[test]
+    fn omitted_discovery_in_a_rest_request_means_hybrid() {
+        let config = crawl_config(&request(r#"{"url":"https://example.com"}"#), BOUND)
+            .expect("valid config");
+        assert_eq!(config.discovery, "hybrid");
+    }
+
+    #[test]
+    fn explicit_discovery_in_a_rest_request_is_kept() {
+        for mode in ["bfs", "sitemap", "hybrid"] {
+            let json = format!(r#"{{"url":"https://example.com","discovery":"{mode}"}}"#);
+            let config = crawl_config(&request(&json), BOUND).expect("valid config");
+            assert_eq!(config.discovery, mode);
+        }
+    }
+
+    #[test]
+    fn unknown_discovery_in_a_rest_request_is_rejected() {
+        let json = r#"{"url":"https://example.com","discovery":"nope"}"#;
+        let err = crawl_config(&request(json), BOUND).expect_err("must be rejected");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rest_discovery_budget_is_half_of_a_short_caller_timeout() {
+        let config = crawl_config(
+            &request(r#"{"url":"https://example.com"}"#),
+            std::time::Duration::from_secs(8),
+        )
+        .expect("valid config");
+        assert_eq!(config.discovery_timeout, std::time::Duration::from_secs(4));
     }
 
     #[test]
