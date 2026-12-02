@@ -227,11 +227,21 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/");
         tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the whole request head before replying: answering after a
+            // partial read races the client mid-write (`UnexpectedMessage`).
             let mut buf = vec![0u8; 4096];
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sock.readable()).await;
-            let _ = sock.try_read(&mut buf);
+            let mut head = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+            })
+            .await;
             let resp = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}");
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.shutdown().await;
