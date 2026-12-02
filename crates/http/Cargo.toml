@@ -50,10 +50,9 @@ flate2 = "1"
 
 # rquickjs links a C library (QuickJS) and cannot build for wasm32.
 # Gating per target keeps the crate WASM-safe even with default features.
-# Pinned to =0.12.1: 0.12.2 published 2026-07-27 (<7 days), 0.12.1 is 21 days old.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rquickjs = { version = "=0.12.1", default-features = true, optional = true }
+rquickjs = { version = "0.12", default-features = true, optional = true }
 
 [dev-dependencies]
-serial_test = "3"
+serial_test = "4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
