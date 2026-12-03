@@ -186,70 +186,68 @@ struct CellContent {
     text: String,
     html: String,
     pending_space: bool,
-    ends_separator: bool,
-    separator_text_pos: usize,
-    separator_html_pos: usize,
+    pending_separator: bool,
 }
 
 impl CellContent {
     fn push_text(&mut self, raw: &str) {
         for ch in raw.chars() {
             if ch.is_whitespace() {
-                if !self.text.is_empty() {
+                if !self.text.is_empty() && !self.pending_separator {
                     self.pending_space = true;
                 }
                 continue;
             }
-            if self.pending_space {
-                if !self.text.ends_with(' ') {
-                    self.text.push(' ');
-                    self.html.push(' ');
-                }
-                self.pending_space = false;
-            }
+            self.begin_visible_content();
             self.text.push(ch);
             push_escaped_text_char(&mut self.html, ch);
-            self.ends_separator = false;
         }
     }
 
-    fn flush_pending_space(&mut self) {
-        if self.pending_space && !self.text.ends_with(' ') {
-            self.text.push(' ');
-            self.html.push(' ');
+    fn begin_visible_content(&mut self) {
+        if self.pending_separator {
+            if !self.text.is_empty() {
+                self.text.push_str(", ");
+                self.html.push_str(", ");
+            }
+            self.pending_separator = false;
+            self.pending_space = false;
+            return;
         }
-        self.pending_space = false;
+        if self.pending_space {
+            if !self.text.ends_with(' ') {
+                self.text.push(' ');
+                self.html.push(' ');
+            }
+            self.pending_space = false;
+        }
     }
 
     fn push_boundary(&mut self) {
-        if self.text.is_empty() || self.ends_separator {
+        if self.text.is_empty() {
             return;
         }
+        self.pending_separator = true;
         self.pending_space = false;
-        self.separator_text_pos = self.text.len();
-        self.separator_html_pos = self.html.len();
-        self.text.push_str(", ");
-        self.html.push_str(", ");
-        self.ends_separator = true;
     }
 
-    fn push_html(&mut self, html: &str) {
-        self.html.push_str(html);
-    }
-
-    fn finish(mut self) -> Self {
-        if self.ends_separator {
-            self.text.truncate(self.separator_text_pos);
-            self.html.truncate(self.separator_html_pos);
+    fn push_link(&mut self, href: &str, inner: CellContent) {
+        if inner.text.is_empty() {
+            return;
         }
-        self
+        self.begin_visible_content();
+        self.text.push_str(&inner.text);
+        self.html
+            .push_str(&format!("<a href=\"{}\">", escape_html_attr(href)));
+        self.html.push_str(&inner.html);
+        self.html.push_str("</a>");
     }
 }
 
 fn cell_content(node: NodeRef<'_>) -> CellContent {
     let mut content = CellContent::default();
     collect_cell_text(node, &mut content);
-    content.finish()
+    content
 }
 
 fn collect_cell_text(node: NodeRef<'_>, out: &mut CellContent) {
@@ -272,16 +270,8 @@ fn collect_cell_text(node: NodeRef<'_>, out: &mut CellContent) {
         if tag == "a"
             && let Some(href) = kept_href(child)
         {
-            out.flush_pending_space();
-            let html_pos = out.html.len();
-            let text_pos = out.text.len();
-            out.push_html(&format!("<a href=\"{}\">", escape_html_attr(&href)));
-            collect_cell_text(child, out);
-            if out.text.len() == text_pos {
-                out.html.truncate(html_pos);
-            } else {
-                out.push_html("</a>");
-            }
+            let inner = cell_content(child);
+            out.push_link(&href, inner);
         } else {
             collect_cell_text(child, out);
         }
@@ -291,32 +281,52 @@ fn collect_cell_text(node: NodeRef<'_>, out: &mut CellContent) {
     }
 }
 
+const BLOCK_BOUNDARY_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "details",
+    "dialog",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "thead",
+    "tfoot",
+    "tr",
+    "td",
+    "th",
+    "ul",
+    "br",
+];
+
 fn is_block_boundary(tag: &str) -> bool {
-    matches!(
-        tag,
-        "div"
-            | "p"
-            | "ul"
-            | "ol"
-            | "dl"
-            | "dt"
-            | "dd"
-            | "table"
-            | "tr"
-            | "td"
-            | "th"
-            | "section"
-            | "blockquote"
-            | "pre"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "li"
-            | "br"
-    )
+    BLOCK_BOUNDARY_TAGS.contains(&tag)
 }
 
 fn kept_href(node: NodeRef<'_>) -> Option<String> {
@@ -502,6 +512,50 @@ mod tests {
         );
         let cell = *doc.select("td").nodes().first().unwrap();
         assert_eq!(cell_content(cell).text, "Linux Foundation");
+    }
+
+    #[test]
+    fn article_and_section_siblings_get_block_boundary() {
+        let doc = Document::from(
+            r#"<html><body><table><tr><td><article>Alpha</article><section>Beta</section></td></tr></table></body></html>"#,
+        );
+        let cell = *doc.select("td").nodes().first().unwrap();
+        assert_eq!(cell_content(cell).text, "Alpha, Beta");
+
+        let doc = Document::from(
+            r#"<html><body><table><tr><td><article>Alpha</article><article>Beta</article></td></tr></table></body></html>"#,
+        );
+        let cell = *doc.select("td").nodes().first().unwrap();
+        assert_eq!(cell_content(cell).text, "Alpha, Beta");
+    }
+
+    #[test]
+    fn hidden_style_matches_only_whole_declarations_in_key_value_tables() {
+        let doc = Document::from(
+            r#"<html><body><table class="infobox"><tbody>
+            <tr><th>Custom</th><td>keep custom<span style="--mobile-display: none"> custom suffix</span></td></tr>
+            <tr><th>Prefixed</th><td>keep prefixed<span style="x-display:none"> prefixed suffix</span></td></tr>
+            <tr><th>Display</th><td>shown<span style="DISPLAY : none !important"> display hidden</span></td></tr>
+            <tr><th>Visibility</th><td>shown<span style="color:red; visibility:hidden"> visibility hidden</span></td></tr>
+            <tr><th>License</th><td>MIT</td></tr>
+            </tbody></table></body></html>"#,
+        );
+        let table = *doc.select("table").nodes().first().unwrap();
+        let lines = key_value_lines(table).unwrap();
+
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Custom: keep custom custom suffix")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Prefixed: keep prefixed prefixed suffix")
+        );
+        assert!(lines.iter().any(|line| line == "Display: shown"));
+        assert!(lines.iter().any(|line| line == "Visibility: shown"));
+        assert!(lines.iter().any(|line| line == "License: MIT"));
     }
 
     #[test]

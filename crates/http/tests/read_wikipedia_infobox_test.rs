@@ -66,6 +66,29 @@ async fn valkey_infobox_website_row_keeps_markdown_link() {
 }
 
 #[tokio::test]
+async fn trailing_break_inside_website_link_does_not_swallow_license_row() {
+    let html = page(
+        r##"<p>Prose that gives the extractor an article-shaped container.</p>
+        <table class="infobox"><tbody>
+        <tr><th>Website</th><td><a href="https://example.org/">Example<br></a></td></tr>
+        <tr><th>License</th><td>MIT</td></tr>
+        </tbody></table>"##,
+    );
+    let out = read_supplied(&params("markdown", &html)).await.unwrap();
+
+    assert!(
+        has_line(&out.content, "Website: [Example](https://example.org/)"),
+        "Website row is not a well-formed markdown link: {:?}",
+        out.content
+    );
+    assert!(
+        has_line(&out.content, "License: MIT"),
+        "License row missing or incorrectly linked: {:?}",
+        out.content
+    );
+}
+
+#[tokio::test]
 async fn javascript_href_in_key_value_cell_is_text_only() {
     let html = page(
         r##"<p>Prose that gives the extractor an article-shaped container.</p>
