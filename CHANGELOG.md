@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/anatolykoptev/ox-browser/compare/v0.10.0...v0.10.1) (2026-12-03)
+
+
+### Fixed
+
+* **http:** infobox rows as Key: Value lines and citation refs removed, by DOM structure ([#256](https://github.com/anatolykoptev/ox-browser/issues/256)) ([e380268](https://github.com/anatolykoptev/ox-browser/commit/e380268a1d568679ba7c599c0dc18177db37f0a2))
+
 ## [0.10.0](https://github.com/anatolykoptev/ox-browser/compare/v0.9.8...v0.10.0) (2026-12-02)
 
 
