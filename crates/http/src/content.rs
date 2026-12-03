@@ -519,6 +519,7 @@ pub fn html_to_fit_markdown(html: &str) -> String {
     // (partial class matches, ID prefixes, ARIA roles on non-standard elements,
     // hidden elements). Tailwind-safe: animation utilities are not noise.
     crate::noise::remove_noise(&doc);
+    crate::dom_prepass::prepare_dom(&doc);
     htmd::convert(&doc.html()).unwrap_or_default()
 }
 
