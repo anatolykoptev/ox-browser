@@ -19,6 +19,8 @@
 
 use dom_query::Document;
 use dom_query::NodeRef;
+use once_cell::sync::Lazy;
+use regex::Regex;
 
 // ---------------------------------------------------------------------------
 // Noise tag names — elements that are always noise
@@ -312,19 +314,18 @@ fn is_structural_id(id: &str) -> bool {
 /// stripping it loses real content (e.g., feature card sections on nextjs.org).
 /// Only `display:none`, `visibility:hidden`, and `aria-hidden="true"` are treated
 /// as truly hidden.
-fn is_hidden(node: &NodeRef) -> bool {
-    if let Some(style) = node.attr("style") {
-        let style = style.to_lowercase();
-        if style.contains("display:none") || style.contains("display: none") {
-            return true;
-        }
-        if style.contains("visibility:hidden") || style.contains("visibility: hidden") {
-            return true;
-        }
+pub(crate) fn is_hidden(node: &NodeRef) -> bool {
+    static HIDDEN_STYLE_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)(?:display\s*:\s*none|visibility\s*:\s*hidden)").unwrap());
+
+    if node
+        .attr("style")
+        .is_some_and(|style| HIDDEN_STYLE_RE.is_match(&style))
+    {
+        return true;
     }
-    if node.has_attr("aria-hidden")
-        && let Some(val) = node.attr("aria-hidden")
-        && val.as_ref() == "true"
+    if let Some(val) = node.attr("aria-hidden")
+        && val.trim().eq_ignore_ascii_case("true")
     {
         return true;
     }

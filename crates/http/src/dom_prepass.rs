@@ -9,8 +9,6 @@
 //! key/value evidence become one block element per `Key: Value` row.
 
 use dom_query::{Document, NodeRef};
-use once_cell::sync::Lazy;
-use regex::Regex;
 
 /// Rewrite a parsed document before `htmd` serializes it as Markdown.
 pub(crate) fn prepare_dom(doc: &Document) {
@@ -70,7 +68,7 @@ fn rewrite_key_value_tables(doc: &Document) {
         let mut replacement = String::from("<div>");
         for line in lines {
             replacement.push_str("<p>");
-            replacement.push_str(&escape_html(&line));
+            replacement.push_str(&line);
             replacement.push_str("</p>");
         }
         replacement.push_str("</div>");
@@ -127,18 +125,18 @@ fn key_value_row(cells: Vec<NodeRef<'_>>, infobox: bool) -> (String, bool, bool)
         && tag_name(cells[1]) == "td"
         && (infobox || attr(cells[0], "scope") == "row")
     {
-        let key = cell_text(cells[0]);
-        let value = cell_text(cells[1]);
-        let line = match (key.is_empty(), value.is_empty()) {
-            (false, false) => format!("{key}: {value}"),
-            (true, false) => value,
-            _ => key,
+        let key = cell_content(cells[0]);
+        let value = cell_content(cells[1]);
+        let line = match (key.text.is_empty(), value.text.is_empty()) {
+            (false, false) => format!("{}: {}", key.html, value.html),
+            (true, false) => value.html,
+            _ => key.html,
         };
         return (line, true, true);
     }
 
     if infobox && cells.len() == 1 && int_attr(cells[0], "colspan") >= KV_ROW_WIDTH {
-        return (cell_text(cells[0]), false, true);
+        return (cell_content(cells[0]).html, false, true);
     }
 
     (String::new(), false, false)
@@ -155,7 +153,7 @@ fn collect_table_rows<'a>(node: NodeRef<'a>, rows: &mut Vec<NodeRef<'a>>) {
     for child in node.children() {
         match tag_name(child).as_str() {
             "tr" => {
-                if !is_hidden(child) {
+                if !is_hidden_in_table(child) {
                     rows.push(child);
                 }
             }
@@ -168,7 +166,9 @@ fn collect_table_rows<'a>(node: NodeRef<'a>, rows: &mut Vec<NodeRef<'a>>) {
 fn row_cells<'a>(row: NodeRef<'a>) -> Vec<NodeRef<'a>> {
     row.children()
         .into_iter()
-        .filter(|cell| matches!(tag_name(*cell).as_str(), "th" | "td") && !is_hidden(*cell))
+        .filter(|cell| {
+            matches!(tag_name(*cell).as_str(), "th" | "td") && !is_hidden_in_table(*cell)
+        })
         .collect()
 }
 
@@ -178,37 +178,166 @@ fn contains_table(node: NodeRef<'_>) -> bool {
         .any(|child| tag_name(child) == "table" || contains_table(child))
 }
 
-/// A cell's visible text on one line: `<br>` and list items become `, `,
-/// whitespace (including NBSP) collapses, and script/style/hidden subtrees
-/// are skipped.
-fn cell_text(node: NodeRef<'_>) -> String {
-    let mut text = String::new();
-    collect_cell_text(node, &mut text);
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed
-        .replace(" ,", ",")
-        .trim_matches(|c| c == ',' || c == ' ')
-        .to_string()
+/// A cell's visible content on one line: block elements become `, `,
+/// whitespace (including NBSP) collapses, script/style/hidden subtrees are
+/// skipped, and safe links keep enough HTML for htmd to emit a Markdown link.
+#[derive(Default)]
+struct CellContent {
+    text: String,
+    html: String,
+    pending_space: bool,
+    ends_separator: bool,
+    separator_text_pos: usize,
+    separator_html_pos: usize,
 }
 
-fn collect_cell_text(node: NodeRef<'_>, out: &mut String) {
+impl CellContent {
+    fn push_text(&mut self, raw: &str) {
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !self.text.is_empty() {
+                    self.pending_space = true;
+                }
+                continue;
+            }
+            if self.pending_space {
+                if !self.text.ends_with(' ') {
+                    self.text.push(' ');
+                    self.html.push(' ');
+                }
+                self.pending_space = false;
+            }
+            self.text.push(ch);
+            push_escaped_text_char(&mut self.html, ch);
+            self.ends_separator = false;
+        }
+    }
+
+    fn flush_pending_space(&mut self) {
+        if self.pending_space && !self.text.ends_with(' ') {
+            self.text.push(' ');
+            self.html.push(' ');
+        }
+        self.pending_space = false;
+    }
+
+    fn push_boundary(&mut self) {
+        if self.text.is_empty() || self.ends_separator {
+            return;
+        }
+        self.pending_space = false;
+        self.separator_text_pos = self.text.len();
+        self.separator_html_pos = self.html.len();
+        self.text.push_str(", ");
+        self.html.push_str(", ");
+        self.ends_separator = true;
+    }
+
+    fn push_html(&mut self, html: &str) {
+        self.html.push_str(html);
+    }
+
+    fn finish(mut self) -> Self {
+        if self.ends_separator {
+            self.text.truncate(self.separator_text_pos);
+            self.html.truncate(self.separator_html_pos);
+        }
+        self
+    }
+}
+
+fn cell_content(node: NodeRef<'_>) -> CellContent {
+    let mut content = CellContent::default();
+    collect_cell_text(node, &mut content);
+    content.finish()
+}
+
+fn collect_cell_text(node: NodeRef<'_>, out: &mut CellContent) {
     for child in node.children() {
         if child.is_text() {
-            out.push_str(&child.text());
+            out.push_text(&child.text());
             continue;
         }
         if !child.is_element() {
             continue;
         }
         let tag = tag_name(child);
-        if tag == "script" || tag == "style" || is_hidden(child) {
+        if tag == "script" || tag == "style" || is_hidden_in_table(child) {
             continue;
         }
-        if tag == "br" || tag == "li" {
-            out.push_str(", ");
+        let block_boundary = is_block_boundary(&tag);
+        if block_boundary {
+            out.push_boundary();
         }
-        collect_cell_text(child, out);
+        if tag == "a"
+            && let Some(href) = kept_href(child)
+        {
+            out.flush_pending_space();
+            let html_pos = out.html.len();
+            let text_pos = out.text.len();
+            out.push_html(&format!("<a href=\"{}\">", escape_html_attr(&href)));
+            collect_cell_text(child, out);
+            if out.text.len() == text_pos {
+                out.html.truncate(html_pos);
+            } else {
+                out.push_html("</a>");
+            }
+        } else {
+            collect_cell_text(child, out);
+        }
+        if block_boundary {
+            out.push_boundary();
+        }
     }
+}
+
+fn is_block_boundary(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div"
+            | "p"
+            | "ul"
+            | "ol"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "section"
+            | "blockquote"
+            | "pre"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "br"
+    )
+}
+
+fn kept_href(node: NodeRef<'_>) -> Option<String> {
+    let href = attr(node, "href");
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let compact: String = href
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    if lower.starts_with("#cite_note")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+    {
+        return None;
+    }
+    Some(href.to_string())
 }
 
 fn table_caption(table: NodeRef<'_>) -> String {
@@ -216,7 +345,7 @@ fn table_caption(table: NodeRef<'_>) -> String {
         .children()
         .into_iter()
         .find(|child| tag_name(*child) == "caption")
-        .map(|caption| cell_text(caption))
+        .map(|caption| cell_content(caption).html)
         .unwrap_or_default()
 }
 
@@ -230,18 +359,12 @@ fn int_attr(node: NodeRef<'_>, name: &str) -> usize {
     attr(node, name).trim().parse().unwrap_or(0)
 }
 
-static HIDDEN_STYLE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:display\s*:\s*none|visibility\s*:\s*hidden)").unwrap());
-
-/// Whether an element is hidden from readers by structural signal: the
-/// `hidden` attribute, `aria-hidden="true"`, class `noprint`, or inline
-/// `display:none` / `visibility:hidden`.
-fn is_hidden(node: NodeRef<'_>) -> bool {
+/// Whether a table element is hidden from readers. The inline-style and ARIA
+/// meaning comes from the shared noise predicate; `hidden` and `noprint` are
+/// table-only because the noise pass deliberately keeps `hidden` subtrees.
+fn is_hidden_in_table(node: NodeRef<'_>) -> bool {
     node.is_element()
-        && (node.has_attr("hidden")
-            || attr(node, "aria-hidden") == "true"
-            || node.has_class("noprint")
-            || HIDDEN_STYLE_RE.is_match(&attr(node, "style")))
+        && (node.has_attr("hidden") || node.has_class("noprint") || crate::noise::is_hidden(&node))
 }
 
 fn node_text(node: NodeRef<'_>) -> String {
@@ -260,10 +383,21 @@ fn attr(node: NodeRef<'_>, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn escape_html(text: &str) -> String {
+fn escape_html_attr(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn push_escaped_text_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        _ => out.push(ch),
+    }
 }
 
 #[cfg(test)]
@@ -353,5 +487,39 @@ mod tests {
         let table = *doc.select("table").nodes().first().unwrap();
         let lines = key_value_lines(table).unwrap();
         assert_eq!(lines, ["Valkey", "A: 1", "B: 2"]);
+    }
+
+    #[test]
+    fn block_boundaries_separate_without_gluing_inline_text() {
+        let doc = Document::from(
+            r#"<html><body><table><tr><td><div>10 mg</div><div>20 mg</div></td></tr></table></body></html>"#,
+        );
+        let cell = *doc.select("td").nodes().first().unwrap();
+        assert_eq!(cell_content(cell).text, "10 mg, 20 mg");
+
+        let doc = Document::from(
+            r#"<html><body><table><tr><td><b>Linux</b> Foundation</td></tr></table></body></html>"#,
+        );
+        let cell = *doc.select("td").nodes().first().unwrap();
+        assert_eq!(cell_content(cell).text, "Linux Foundation");
+    }
+
+    #[test]
+    fn display_none_with_extra_whitespace_is_hidden_in_noise_and_tables() {
+        let noise_doc = Document::from(
+            r#"<html><body><div style="display:  none">Hidden noise</div><div>Visible</div></body></html>"#,
+        );
+        crate::noise::remove_noise(&noise_doc);
+        let html = noise_doc.html();
+        assert!(!html.contains("Hidden noise"));
+        assert!(html.contains("Visible"));
+
+        let table_doc = Document::from(
+            r#"<html><body><table class="infobox"><tr><th>Dose</th><td>10 mg<span style="display:  none"> hidden dose</span></td></tr><tr><th>License</th><td>MIT</td></tr></table></body></html>"#,
+        );
+        prepare_dom(&table_doc);
+        let html = table_doc.html();
+        assert!(html.contains("Dose: 10 mg"));
+        assert!(!html.contains("hidden dose"));
     }
 }

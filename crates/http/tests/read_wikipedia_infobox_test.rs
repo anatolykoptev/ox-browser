@@ -55,6 +55,40 @@ async fn wikipedia_infobox_is_key_value_lines_and_citations_are_removed() {
 }
 
 #[tokio::test]
+async fn valkey_infobox_website_row_keeps_markdown_link() {
+    let out = read_supplied(&params("markdown", FIXTURE)).await.unwrap();
+
+    assert!(
+        has_line(&out.content, "Website: [valkey.io](https://valkey.io/)"),
+        "Website row is not a markdown link to its href: {:?}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn javascript_href_in_key_value_cell_is_text_only() {
+    let html = page(
+        r##"<p>Prose that gives the extractor an article-shaped container.</p>
+        <table class="infobox"><tbody>
+        <tr><th>Website</th><td><a href="javascript:alert(1)">example</a></td></tr>
+        <tr><th>License</th><td>MIT</td></tr>
+        </tbody></table>"##,
+    );
+    let out = read_supplied(&params("markdown", &html)).await.unwrap();
+
+    assert!(
+        out.content.contains("Website: example"),
+        "javascript link text missing: {:?}",
+        out.content
+    );
+    assert!(
+        !out.content.contains("javascript:alert"),
+        "javascript href survived as a link destination: {:?}",
+        out.content
+    );
+}
+
+#[tokio::test]
 async fn infobox_caption_full_width_rows_and_hidden_cell_content_are_structural() {
     let html = page(
         r##"<p>Prose that makes this a readable article fixture rather than a bare table.</p>
