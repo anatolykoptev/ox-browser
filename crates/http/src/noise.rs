@@ -312,23 +312,46 @@ fn is_structural_id(id: &str) -> bool {
 /// stripping it loses real content (e.g., feature card sections on nextjs.org).
 /// Only `display:none`, `visibility:hidden`, and `aria-hidden="true"` are treated
 /// as truly hidden.
-fn is_hidden(node: &NodeRef) -> bool {
-    if let Some(style) = node.attr("style") {
-        let style = style.to_lowercase();
-        if style.contains("display:none") || style.contains("display: none") {
-            return true;
-        }
-        if style.contains("visibility:hidden") || style.contains("visibility: hidden") {
-            return true;
-        }
+pub(crate) fn is_hidden(node: &NodeRef) -> bool {
+    if node
+        .attr("style")
+        .is_some_and(|style| hidden_inline_style(&style))
+    {
+        return true;
     }
-    if node.has_attr("aria-hidden")
-        && let Some(val) = node.attr("aria-hidden")
-        && val.as_ref() == "true"
+    if let Some(val) = node.attr("aria-hidden")
+        && val.trim().eq_ignore_ascii_case("true")
     {
         return true;
     }
     false
+}
+
+fn hidden_inline_style(style: &str) -> bool {
+    style.split(';').any(|declaration| {
+        let Some((property, value)) = declaration.split_once(':') else {
+            return false;
+        };
+        let expected = if property.trim().eq_ignore_ascii_case("display") {
+            "none"
+        } else if property.trim().eq_ignore_ascii_case("visibility") {
+            "hidden"
+        } else {
+            return false;
+        };
+        hidden_style_value(value, expected)
+    })
+}
+
+fn hidden_style_value(value: &str, expected: &str) -> bool {
+    let (base, important) = match value.split_once('!') {
+        Some((base, important)) => (base, Some(important)),
+        None => (value, None),
+    };
+    if !base.trim().eq_ignore_ascii_case(expected) {
+        return false;
+    }
+    important.is_none_or(|important| important.trim().eq_ignore_ascii_case("important"))
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +469,24 @@ mod tests {
         let html = r#"<html><body><div aria-hidden="true">Hidden from screen readers</div><div aria-hidden="false">Visible</div></body></html>"#;
         let doc = Document::from(html);
         assert_eq!(count_noise(&doc), 1);
+    }
+
+    #[test]
+    fn hidden_style_matches_only_whole_declarations_in_remove_noise() {
+        let html = r#"<html><body>
+            <div style="--mobile-display: none">custom property visible</div>
+            <div style="x-display:none">prefixed property visible</div>
+            <div style="DISPLAY : none !important">display hidden</div>
+            <div style="color:red; visibility:hidden">visibility hidden</div>
+        </body></html>"#;
+        let doc = Document::from(html);
+        remove_noise(&doc);
+        let html_out = doc.html();
+
+        assert!(html_out.contains("custom property visible"));
+        assert!(html_out.contains("prefixed property visible"));
+        assert!(!html_out.contains("display hidden"));
+        assert!(!html_out.contains("visibility hidden"));
     }
 
     #[test]
