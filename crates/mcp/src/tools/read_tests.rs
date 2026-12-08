@@ -179,3 +179,42 @@ async fn mcp_read_rejects_html_and_never_fetches() {
     let _ = server.do_read(plain, auth()).await;
     assert_eq!(FETCHES.load(Ordering::SeqCst), 1, "control must fetch");
 }
+
+// ── ADVERTISED SCHEMA (issue #146) ────────────────────────────────────────────
+//
+// The generated JSON schema is the contract an MCP client reads. Assert the
+// exact property set both directions: an extra advertised key fails just as a
+// missing one does. The negative half is load-bearing — `timeout_secs` is
+// accepted on input via a serde alias but must NOT be advertised; this is what
+// goes red if a schemars bump starts emitting aliases.
+
+// Mutation: renaming `timeout` to `timeout_secs` with `#[serde(rename)]` on
+// `ReadInput.timeout` fails this test by assertion; likewise adding a
+// `#[serde(rename = "...")]` drift or a new field without updating the
+// expected set fails the exact-set comparison.
+#[test]
+fn read_input_schema_properties_exact() {
+    use std::collections::BTreeSet;
+    // The REGISTERED schema — the same object the MCP `tools/list` response
+    // serializes — not `schema_for!(ReadInput)`, so a drift between the
+    // struct and what the server actually advertises cannot stay green.
+    let mut actual: BTreeSet<String> = crate::tools::advertised_properties("read");
+    // `html` is advertised (it is a typed field of `ReadInput`) but rejected
+    // by `do_read` for every value — extraction from supplied HTML is
+    // HTTP-only (`POST /read`). A phantom over MCP, it is not pinned in the
+    // expected set; this test neither blesses nor forbids its presence.
+    actual.remove("html");
+    let expected: BTreeSet<String> = ["url", "format", "max_length", "timeout", "tls_strict"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "advertised property set drifted; negative half: `timeout_secs` must NOT be advertised \
+         (accepted as an input alias only) — if it appears, a schemars bump started emitting aliases"
+    );
+    assert!(
+        !actual.contains("timeout_secs"),
+        "`timeout_secs` must NOT be an advertised property of the `read` tool"
+    );
+}

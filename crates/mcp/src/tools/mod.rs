@@ -272,3 +272,22 @@ impl OxMcpServer {
             .await
     }
 }
+
+/// Test helper: the exact property-name set the MCP server advertises for a
+/// registered tool — read from the tool router (the same object `tools/list`
+/// serializes), not from `schema_for!` on the input struct, so a drift
+/// between the struct and the registered schema cannot stay green.
+#[cfg(test)]
+pub(crate) fn advertised_properties(tool_name: &str) -> std::collections::BTreeSet<String> {
+    let router = OxMcpServer::tool_router();
+    let tool = router
+        .get(tool_name)
+        .unwrap_or_else(|| panic!("tool `{tool_name}` is not registered"));
+    tool.input_schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .expect("registered input_schema must have a properties object")
+        .keys()
+        .cloned()
+        .collect()
+}
