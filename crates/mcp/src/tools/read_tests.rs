@@ -111,24 +111,19 @@ fn read_input_timeout_secs_alias_resolves() {
     );
 }
 
-/// Supplied HTML is HTTP-only: rmcp buffers the whole request before any cap
-/// and logs full requests at debug level. An MCP `read` that carries `html` is
-/// rejected up front, and the fetch path is never reached (counting handler);
-/// the same server fetches for a request without `html` (control).
-///
-/// Mutation: remove the `input.html.is_some()` rejection in `read.rs` -> the
-/// call fetches `url` -> RED.
-#[tokio::test]
-async fn mcp_read_rejects_html_and_never_fetches() {
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+static FETCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// A server whose transport only counts requests and never reaches the
+/// network: any fetch is visible in `FETCHES` and fails closed.
+fn counting_server() -> super::OxMcpServer {
     use async_trait::async_trait;
     use ox_http::{CookieCache, CookieProvider, Handler, HttpClient, HttpConfig};
     use ox_http::{HttpResponse, Request};
     use ox_js::gobrowser_proxy::GoBrowserProxy;
-    use ox_js::inbound_auth::InboundAuth;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static FETCHES: AtomicUsize = AtomicUsize::new(0);
 
     struct Counting;
     #[async_trait]
@@ -151,7 +146,7 @@ async fn mcp_read_rejects_html_and_never_fetches() {
         }
     }
 
-    let server = super::OxMcpServer::new(
+    super::OxMcpServer::new(
         Arc::new(NoSolve),
         Arc::new(CookieCache::new(Duration::from_secs(60))),
         Arc::new(HttpClient::with_chain(
@@ -161,13 +156,28 @@ async fn mcp_read_rejects_html_and_never_fetches() {
         ox_js::EndpointDefaults::default(),
         ox_media::MediaConfig::default(),
         Arc::new(GoBrowserProxy::new("http://127.0.0.1:1".to_owned(), "")),
-    );
-    let auth =
-        || -> InboundAuth { crate::tools::chrome_interact::inbound_auth(&Default::default()) };
+    )
+}
+
+fn test_auth() -> ox_js::inbound_auth::InboundAuth {
+    crate::tools::chrome_interact::inbound_auth(&Default::default())
+}
+
+/// Supplied HTML is HTTP-only: rmcp buffers the whole request before any cap
+/// and logs full requests at debug level. An MCP `read` that carries `html` is
+/// rejected up front, and the fetch path is never reached (counting handler);
+/// the same server fetches for a request without `html` (control).
+///
+/// Mutation: remove the `input.html.is_some()` rejection in `read.rs` -> the
+/// call fetches `url` -> RED.
+#[tokio::test]
+async fn mcp_read_rejects_html_and_never_fetches() {
+    FETCHES.store(0, Ordering::SeqCst);
+    let server = counting_server();
 
     let with_html: ReadInput =
         serde_json::from_str(r#"{"url":"http://1.1.1.1/p","html":"<p>hi</p>"}"#).unwrap();
-    let err = server.do_read(with_html, auth()).await.unwrap_err();
+    let err = server.do_read(with_html, test_auth()).await.unwrap_err();
     assert!(
         err.message.contains("HTTP-only"),
         "unexpected error: {err:?}"
@@ -176,8 +186,37 @@ async fn mcp_read_rejects_html_and_never_fetches() {
 
     // Control: without html the same server does reach the transport.
     let plain: ReadInput = serde_json::from_str(r#"{"url":"http://1.1.1.1/p"}"#).unwrap();
-    let _ = server.do_read(plain, auth()).await;
+    let _ = server.do_read(plain, test_auth()).await;
     assert_eq!(FETCHES.load(Ordering::SeqCst), 1, "control must fetch");
+}
+
+/// `html` stays a typed, deserializable field whose non-null value is rejected
+/// by `do_read` with invalid-params, but it is not part of the advertised
+/// input schema: a rejected argument must not be in the contract (issue #260).
+// Mutation: removing the schemars skip from ReadInput.html makes this fail by assertion.
+#[tokio::test]
+async fn read_html_argument_still_rejected_but_not_advertised() {
+    let advertised = crate::tools::advertised_properties("read");
+    assert!(
+        !advertised.contains("html"),
+        "`html` must NOT be an advertised property of the `read` tool: {advertised:?}"
+    );
+
+    let input: ReadInput =
+        serde_json::from_str(r#"{"url":"http://1.1.1.1/p","html":"<p>hi</p>"}"#).unwrap();
+    assert!(
+        input.html.is_some(),
+        "a non-null `html` must still deserialize into the typed field"
+    );
+
+    let err = counting_server()
+        .do_read(input, test_auth())
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("HTTP-only"),
+        "non-null `html` must still be rejected: {err:?}"
+    );
 }
 
 // ── ADVERTISED SCHEMA (issue #146) ────────────────────────────────────────────
@@ -198,12 +237,7 @@ fn read_input_schema_properties_exact() {
     // The REGISTERED schema — the same object the MCP `tools/list` response
     // serializes — not `schema_for!(ReadInput)`, so a drift between the
     // struct and what the server actually advertises cannot stay green.
-    let mut actual: BTreeSet<String> = crate::tools::advertised_properties("read");
-    // `html` is advertised (it is a typed field of `ReadInput`) but rejected
-    // by `do_read` for every value — extraction from supplied HTML is
-    // HTTP-only (`POST /read`). A phantom over MCP, it is not pinned in the
-    // expected set; this test neither blesses nor forbids its presence.
-    actual.remove("html");
+    let actual: BTreeSet<String> = crate::tools::advertised_properties("read");
     let expected: BTreeSet<String> = ["url", "format", "max_length", "timeout", "tls_strict"]
         .iter()
         .map(|s| (*s).to_string())
