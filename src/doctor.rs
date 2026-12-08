@@ -916,6 +916,90 @@ mod tests {
         );
     }
 
+    /// Cloudflare's canonical JS-challenge response body, marker-positive for
+    /// `detect_cloudflare`: a `cloudflare` Server header plus the
+    /// `challenge-platform` script marker in a 503 body.
+    fn cloudflare_challenge_body() -> &'static str {
+        "<html><head><title>Just a moment...</title></head><body><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script></body></html>"
+    }
+
+    /// The same challenge as a wire response, with a correct Content-Length.
+    fn cloudflare_challenge_response() -> Vec<u8> {
+        let body = cloudflare_challenge_body();
+        format!(
+            "HTTP/1.1 503 Service Unavailable\r\nServer: cloudflare\r\ncf-mitigated: challenge\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    // Mutation: building the probe client with quality_check on (the HttpConfig::default() path) makes this fail by assertion.
+    /// A marker-positive Cloudflare challenge still counts as reachable: the
+    /// probe measures whether the service answers HTTP at all, not whether the
+    /// answer is usable content.
+    #[tokio::test]
+    async fn probe_reachable_treats_cloudflare_challenge_503_as_reachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/");
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let _ = sock.read(&mut [0u8; 1024]).await;
+            sock.write_all(&cloudflare_challenge_response())
+                .await
+                .unwrap();
+        });
+
+        let result = probe_reachable(&url).await;
+        assert!(
+            result.is_ok(),
+            "a Cloudflare challenge is still an HTTP answer, got: {result:?}"
+        );
+
+        // The fixture is not a guess at Cloudflare's shape: the exact response
+        // is positive for the real quality classifier, which raises genuine-CF
+        // `HttpError::Cloudflare` before the status-only inference.
+        struct ChallengeHandler;
+
+        #[async_trait::async_trait]
+        impl ox_http::Handler for ChallengeHandler {
+            async fn handle(
+                &self,
+                req: ox_http::Request,
+            ) -> ox_http::Result<ox_http::HttpResponse> {
+                let mut headers = wreq::header::HeaderMap::new();
+                headers.insert("server", "cloudflare".parse().unwrap());
+                headers.insert("cf-mitigated", "challenge".parse().unwrap());
+                Ok(ox_http::HttpResponse {
+                    status: 503,
+                    url: req.url,
+                    headers,
+                    body: cloudflare_challenge_body().to_owned(),
+                    tls_unverified_reason: None,
+                })
+            }
+        }
+
+        let handler = ox_http::chain(
+            vec![ox_http::quality_check_middleware()],
+            std::sync::Arc::new(ChallengeHandler),
+        );
+        let err = handler
+            .handle(ox_http::Request {
+                method: "GET".into(),
+                url: "https://example.com/".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("the fixture must be genuine-CF-positive for quality_check");
+        assert!(
+            matches!(err, ox_http::HttpError::Cloudflare(..)),
+            "expected HttpError::Cloudflare, got: {err:?}"
+        );
+    }
+
     /// A probe against a closed port reports unreachable with an observed
     /// error string (connection refused), not a bare "unreachable".
     #[tokio::test]
@@ -943,10 +1027,7 @@ mod tests {
     /// respond `response`, and return what was read. `None` when nothing
     /// connects — the probe went DIRECT instead of through the proxy (the
     /// #178 bug being guarded against).
-    async fn accept_once(
-        listener: tokio::net::TcpListener,
-        response: &'static [u8],
-    ) -> Option<String> {
+    async fn accept_once(listener: tokio::net::TcpListener, response: Vec<u8>) -> Option<String> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut sock, _) =
             tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
@@ -958,8 +1039,37 @@ mod tests {
             .await
             .ok()?
             .ok()?;
-        let _ = sock.write_all(response).await;
+        let _ = sock.write_all(&response).await;
         Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+
+    // Mutation: building the probe client with quality_check on (the HttpConfig::default() path) makes this fail by assertion.
+    /// The proxy probe applies the same rule: a marker-positive Cloudflare
+    /// challenge returned through the proxy proves the proxy accepted and
+    /// forwarded the request, so the proxy is reachable.
+    #[tokio::test]
+    async fn probe_proxy_reachable_treats_cloudflare_challenge_503_as_reachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dial = tokio::spawn(accept_once(listener, cloudflare_challenge_response()));
+
+        let result = probe_proxy_reachable(
+            &format!("http://127.0.0.1:{port}"),
+            "http://target.invalid/",
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "a Cloudflare challenge through the proxy must count as reachable, got: {result:?}"
+        );
+        let request = dial
+            .await
+            .unwrap()
+            .expect("the probe must dial the configured loopback proxy");
+        assert!(
+            request.starts_with("GET http://target.invalid/"),
+            "an http target through the proxy is an absolute-URI GET, got: {request:?}"
+        );
     }
 
     /// #179: a `socks*` proxy URL is refused by `build_proxy` before any
@@ -1036,7 +1146,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let dial = tokio::spawn(accept_once(
             listener,
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
         ));
         let mut checks = Vec::new();
         check_proxy(
