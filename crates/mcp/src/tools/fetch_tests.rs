@@ -246,14 +246,10 @@ fn default_true_via_serde_default() {
 #[test]
 fn fetch_input_schema_properties_exact() {
     use std::collections::BTreeSet;
-    let schema = rmcp::schemars::schema_for!(FetchInput);
-    let value = serde_json::to_value(&schema).unwrap();
-    let actual: BTreeSet<String> = value["properties"]
-        .as_object()
-        .expect("schema must have a properties object")
-        .keys()
-        .cloned()
-        .collect();
+    // The REGISTERED schema — the same object the MCP `tools/list` response
+    // serializes — not `schema_for!(FetchInput)`, so a drift between the
+    // struct and what the server actually advertises cannot stay green.
+    let actual: BTreeSet<String> = crate::tools::advertised_properties("fetch");
     let expected: BTreeSet<String> = [
         "url",
         "method",
@@ -272,7 +268,7 @@ fn fetch_input_schema_properties_exact() {
     );
     assert!(
         !actual.contains("timeout_secs"),
-        "`timeout_secs` must NOT be an advertised property of FetchInput"
+        "`timeout_secs` must NOT be an advertised property of the `fetch` tool"
     );
 }
 
@@ -281,14 +277,10 @@ fn fetch_input_schema_properties_exact() {
 #[test]
 fn fetch_smart_input_schema_properties_exact() {
     use std::collections::BTreeSet;
-    let schema = rmcp::schemars::schema_for!(FetchSmartInput);
-    let value = serde_json::to_value(&schema).unwrap();
-    let actual: BTreeSet<String> = value["properties"]
-        .as_object()
-        .expect("schema must have a properties object")
-        .keys()
-        .cloned()
-        .collect();
+    // The REGISTERED schema — the same object the MCP `tools/list` response
+    // serializes — not `schema_for!(FetchSmartInput)`, so a drift between the
+    // struct and what the server actually advertises cannot stay green.
+    let actual: BTreeSet<String> = crate::tools::advertised_properties("fetch_smart");
     let expected: BTreeSet<String> = ["url", "save_to_file"]
         .iter()
         .map(|s| (*s).to_string())
@@ -300,6 +292,6 @@ fn fetch_smart_input_schema_properties_exact() {
     );
     assert!(
         !actual.contains("timeout_secs"),
-        "`timeout_secs` must NOT be an advertised property of FetchSmartInput"
+        "`timeout_secs` must NOT be an advertised property of the `fetch_smart` tool"
     );
 }

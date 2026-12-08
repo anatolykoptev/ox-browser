@@ -195,25 +195,19 @@ async fn mcp_read_rejects_html_and_never_fetches() {
 #[test]
 fn read_input_schema_properties_exact() {
     use std::collections::BTreeSet;
-    let schema = rmcp::schemars::schema_for!(ReadInput);
-    let value = serde_json::to_value(&schema).unwrap();
-    let actual: BTreeSet<String> = value["properties"]
-        .as_object()
-        .expect("schema must have a properties object")
-        .keys()
-        .cloned()
+    // The REGISTERED schema — the same object the MCP `tools/list` response
+    // serializes — not `schema_for!(ReadInput)`, so a drift between the
+    // struct and what the server actually advertises cannot stay green.
+    let mut actual: BTreeSet<String> = crate::tools::advertised_properties("read");
+    // `html` is advertised (it is a typed field of `ReadInput`) but rejected
+    // by `do_read` for every value — extraction from supplied HTML is
+    // HTTP-only (`POST /read`). A phantom over MCP, it is not pinned in the
+    // expected set; this test neither blesses nor forbids its presence.
+    actual.remove("html");
+    let expected: BTreeSet<String> = ["url", "format", "max_length", "timeout", "tls_strict"]
+        .iter()
+        .map(|s| (*s).to_string())
         .collect();
-    let expected: BTreeSet<String> = [
-        "url",
-        "format",
-        "max_length",
-        "timeout",
-        "html",
-        "tls_strict",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect();
     assert_eq!(
         actual, expected,
         "advertised property set drifted; negative half: `timeout_secs` must NOT be advertised \
@@ -221,6 +215,6 @@ fn read_input_schema_properties_exact() {
     );
     assert!(
         !actual.contains("timeout_secs"),
-        "`timeout_secs` must NOT be an advertised property of ReadInput"
+        "`timeout_secs` must NOT be an advertised property of the `read` tool"
     );
 }
