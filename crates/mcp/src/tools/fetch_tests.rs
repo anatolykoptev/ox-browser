@@ -230,3 +230,76 @@ fn default_true_via_serde_default() {
         serde_json::from_str(r#"{"url":"https://x.com","save_to_file":false}"#).unwrap();
     assert!(!input2.save_to_file);
 }
+
+// ── ADVERTISED SCHEMA (issue #146) ────────────────────────────────────────────
+//
+// The generated JSON schema is the contract an MCP client reads. Assert the
+// exact property set both directions: an extra advertised key fails just as a
+// missing one does. The negative half is load-bearing — `timeout_secs` is
+// accepted on input via a serde alias but must NOT be advertised; this is what
+// goes red if a schemars bump starts emitting aliases.
+
+// Mutation: renaming `timeout` to `timeout_secs` with `#[serde(rename)]` on
+// `FetchInput.timeout` fails this test by assertion; likewise adding a
+// `#[serde(rename = "timeoutSecs")]`-style drift or a new field without
+// updating the expected set fails the exact-set comparison.
+#[test]
+fn fetch_input_schema_properties_exact() {
+    use std::collections::BTreeSet;
+    let schema = rmcp::schemars::schema_for!(FetchInput);
+    let value = serde_json::to_value(&schema).unwrap();
+    let actual: BTreeSet<String> = value["properties"]
+        .as_object()
+        .expect("schema must have a properties object")
+        .keys()
+        .cloned()
+        .collect();
+    let expected: BTreeSet<String> = [
+        "url",
+        "method",
+        "body",
+        "content_type",
+        "timeout",
+        "tls_strict",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    assert_eq!(
+        actual, expected,
+        "advertised property set drifted; negative half: `timeout_secs` must NOT be advertised \
+         (accepted as an input alias only) — if it appears, a schemars bump started emitting aliases"
+    );
+    assert!(
+        !actual.contains("timeout_secs"),
+        "`timeout_secs` must NOT be an advertised property of FetchInput"
+    );
+}
+
+// Mutation: adding any field to `FetchSmartInput` (or a rename drift) without
+// updating this test fails the exact-set assertion.
+#[test]
+fn fetch_smart_input_schema_properties_exact() {
+    use std::collections::BTreeSet;
+    let schema = rmcp::schemars::schema_for!(FetchSmartInput);
+    let value = serde_json::to_value(&schema).unwrap();
+    let actual: BTreeSet<String> = value["properties"]
+        .as_object()
+        .expect("schema must have a properties object")
+        .keys()
+        .cloned()
+        .collect();
+    let expected: BTreeSet<String> = ["url", "save_to_file"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "advertised property set drifted; negative half: `timeout_secs` must NOT be advertised \
+         (accepted as an input alias only) — if it appears, a schemars bump started emitting aliases"
+    );
+    assert!(
+        !actual.contains("timeout_secs"),
+        "`timeout_secs` must NOT be an advertised property of FetchSmartInput"
+    );
+}

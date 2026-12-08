@@ -179,3 +179,48 @@ async fn mcp_read_rejects_html_and_never_fetches() {
     let _ = server.do_read(plain, auth()).await;
     assert_eq!(FETCHES.load(Ordering::SeqCst), 1, "control must fetch");
 }
+
+// ── ADVERTISED SCHEMA (issue #146) ────────────────────────────────────────────
+//
+// The generated JSON schema is the contract an MCP client reads. Assert the
+// exact property set both directions: an extra advertised key fails just as a
+// missing one does. The negative half is load-bearing — `timeout_secs` is
+// accepted on input via a serde alias but must NOT be advertised; this is what
+// goes red if a schemars bump starts emitting aliases.
+
+// Mutation: renaming `timeout` to `timeout_secs` with `#[serde(rename)]` on
+// `ReadInput.timeout` fails this test by assertion; likewise adding a
+// `#[serde(rename = "...")]` drift or a new field without updating the
+// expected set fails the exact-set comparison.
+#[test]
+fn read_input_schema_properties_exact() {
+    use std::collections::BTreeSet;
+    let schema = rmcp::schemars::schema_for!(ReadInput);
+    let value = serde_json::to_value(&schema).unwrap();
+    let actual: BTreeSet<String> = value["properties"]
+        .as_object()
+        .expect("schema must have a properties object")
+        .keys()
+        .cloned()
+        .collect();
+    let expected: BTreeSet<String> = [
+        "url",
+        "format",
+        "max_length",
+        "timeout",
+        "html",
+        "tls_strict",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    assert_eq!(
+        actual, expected,
+        "advertised property set drifted; negative half: `timeout_secs` must NOT be advertised \
+         (accepted as an input alias only) — if it appears, a schemars bump started emitting aliases"
+    );
+    assert!(
+        !actual.contains("timeout_secs"),
+        "`timeout_secs` must NOT be an advertised property of ReadInput"
+    );
+}
