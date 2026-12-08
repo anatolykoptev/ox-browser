@@ -36,8 +36,11 @@ pub struct ReadInput {
     /// NOT SUPPORTED over MCP. Typed to accept any value so that a caller who
     /// sends it gets an explicit invalid-arguments error instead of a silent
     /// fetch of `url`. Supplied-HTML extraction is HTTP-only (`POST /read`):
-    /// the MCP transport buffers and can log whole requests.
+    /// the MCP transport buffers and can log whole requests. Deliberately not
+    /// advertised in the input schema (`schemars(skip)`): a rejected argument
+    /// must not be part of the contract clients read (issue #260).
     #[serde(default)]
+    #[schemars(skip)]
     pub html: Option<serde_json::Value>,
     /// Set true to refuse a page whose TLS certificate fails verification
     /// (unknown or removed root, expired, hostname mismatch, self-signed).
