@@ -119,7 +119,7 @@ async fn fetch_smart_inner(
                 0,
                 String::new(),
                 "auto",
-                false,
+                crate::fetch::cf_flags_from_error(&e).0,
                 start,
                 save,
                 &url,
@@ -280,6 +280,47 @@ mod tests {
         let json = serde_json::to_value(&resp).unwrap();
         assert!(json.get("body").is_none());
         assert_eq!(json["file_path"], "/tmp/ox-browser/example.com_abc.html");
+    }
+
+    /// Issue #16: when the HTTP layer fails with `HttpError::Cloudflare`,
+    /// /fetch-smart must report `cf_detected: true` — the error arm is the
+    /// one that fires precisely when a challenge blocked the fetch.
+    /// Reverting the arm to a hardcoded `false` turns this RED.
+    #[tokio::test]
+    async fn fetch_smart_error_arm_reports_cf_for_genuine_challenge() {
+        use ox_http::{HttpResponse, Request};
+
+        struct CfErrorHandler;
+        #[async_trait]
+        impl ox_http::Handler for CfErrorHandler {
+            async fn handle(&self, req: Request) -> ox_http::Result<HttpResponse> {
+                let _ = req;
+                Err(ox_http::HttpError::Cloudflare(
+                    ox_http::ChallengeType::JsChallenge,
+                    403,
+                    "ray".into(),
+                ))
+            }
+        }
+        let mut state = test_state();
+        state.http_client = Arc::new(HttpClient::with_chain(
+            Arc::new(CfErrorHandler),
+            HttpConfig {
+                retry: None,
+                cloudflare_detect: false,
+                quality_check: false,
+                ..HttpConfig::default()
+            },
+        ));
+        let req = FetchSmartRequest {
+            url: "http://1.1.1.1".into(),
+            timeout: None,
+            save_to_file: None,
+        };
+        let (status, _, json) =
+            fetch_smart(State(state), InboundAuth::from_marker(None), Json(req)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(json.cf_detected, "genuine CF error must classify");
     }
 
     /// A local limiter refusal answers 429 + a real `Retry-After` header, not

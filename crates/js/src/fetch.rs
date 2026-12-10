@@ -86,6 +86,19 @@ pub struct FetchResponse {
     pub quality: Option<ox_http::content_quality::ContentQuality>,
 }
 
+/// Classify the Cloudflare fields of a FAILED fetch from the error itself
+/// (issue #16). A genuine Cloudflare challenge carries its challenge type,
+/// so `cf_detected`/`cf_type` are derivable in the error arm — the arm that
+/// fires precisely when a challenge blocked the fetch. `CloudflareInferred`
+/// is a bare-status fallback, NOT a genuine Cloudflare marker, and stays
+/// `false` like every other error. Shared by `/fetch` and `/fetch-smart`.
+pub(crate) fn cf_flags_from_error(e: &ox_http::HttpError) -> (bool, Option<String>) {
+    match e {
+        ox_http::HttpError::Cloudflare(ty, ..) => (true, Some(ty.to_string())),
+        _ => (false, None),
+    }
+}
+
 /// `POST /fetch`. A local rate-limit refusal answers 429 with a real
 /// `Retry-After` header; every other outcome carries no extra headers.
 pub async fn fetch(
@@ -272,20 +285,23 @@ async fn fetch_inner(
         // this call's deadline. Nothing was sent upstream. Answer 429 at once
         // with `Retry-After` (also mirrored into `headers` here; `fetch` lifts
         // it to a real HTTP header) instead of sleeping into a 504.
-        CallOutcome::Ok(Err(e)) => (
-            StatusCode::BAD_GATEWAY,
-            Json(FetchResponse {
-                status: 0,
-                headers: HashMap::new(),
-                body: String::new(),
-                cf_detected: false,
-                cf_type: None,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                error: Some(e.to_string()),
-                quality: None,
-                tls: None,
-            }),
-        ),
+        CallOutcome::Ok(Err(e)) => {
+            let (cf_detected, cf_type) = cf_flags_from_error(&e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(FetchResponse {
+                    status: 0,
+                    headers: HashMap::new(),
+                    body: String::new(),
+                    cf_detected,
+                    cf_type,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    error: Some(e.to_string()),
+                    quality: None,
+                    tls: None,
+                }),
+            )
+        }
         // The per-call bound fired — distinct from an upstream failure
         // (502): 504 Gateway Timeout, with an error string naming the
         // bound so a caller can tell "I bounded this" from "the site
@@ -807,5 +823,177 @@ mod tests {
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["cf_detected"], true);
         assert_eq!(json["cf_type"], "managed_challenge_200");
+    }
+
+    // ── Issue #16: cf classification in the error arm ────────────────────
+
+    /// The shared mapping: a genuine `HttpError::Cloudflare` carries its
+    /// challenge type; `CloudflareInferred` (a bare-status fallback) and
+    /// every unrelated error stay `false`/`None`.
+    #[test]
+    fn cf_flags_from_error_maps_only_genuine_cloudflare() {
+        use ox_http::{ChallengeType, HttpError};
+        for (ty, want) in [
+            (ChallengeType::JsChallenge, "js_challenge"),
+            (ChallengeType::Turnstile, "managed_challenge"),
+            (ChallengeType::ManagedChallenge, "managed_challenge_200"),
+            (ChallengeType::Block, "block"),
+        ] {
+            let e = HttpError::Cloudflare(ty, 403, "ray".into());
+            assert_eq!(
+                cf_flags_from_error(&e),
+                (true, Some(want.into())),
+                "genuine {ty:?} classifies"
+            );
+        }
+
+        let inferred = HttpError::CloudflareInferred(
+            403,
+            Box::new(HttpResponse {
+                status: 403,
+                url: "https://example.com".into(),
+                headers: Default::default(),
+                body: String::new(),
+                tls_unverified_reason: None,
+            }),
+        );
+        assert_eq!(
+            cf_flags_from_error(&inferred),
+            (false, None),
+            "inferred is not a genuine Cloudflare marker"
+        );
+        let unrelated = HttpError::ProxyPool("x".into());
+        assert_eq!(cf_flags_from_error(&unrelated), (false, None));
+    }
+
+    /// Build an AppState whose base handler fails every call with `err`.
+    fn state_with_error_handler(err: ox_http::HttpError) -> AppState {
+        use std::sync::Mutex;
+        struct FailingHandler(Mutex<Option<ox_http::HttpError>>);
+        #[async_trait]
+        impl Handler for FailingHandler {
+            async fn handle(&self, req: Request) -> ox_http::Result<HttpResponse> {
+                let _ = req;
+                // Clone-by-construction: the error kinds used here are all
+                // reconstructible; take() would starve a second attempt, so
+                // rebuild the same shape on every call.
+                Err(match self.0.lock().unwrap().as_ref().unwrap() {
+                    ox_http::HttpError::Cloudflare(ty, status, ray) => {
+                        ox_http::HttpError::Cloudflare(*ty, *status, ray.clone())
+                    }
+                    ox_http::HttpError::CloudflareInferred(status, resp) => {
+                        ox_http::HttpError::CloudflareInferred(
+                            *status,
+                            Box::new(HttpResponse {
+                                status: resp.status,
+                                url: resp.url.clone(),
+                                headers: resp.headers.clone(),
+                                body: resp.body.clone(),
+                                tls_unverified_reason: resp.tls_unverified_reason.clone(),
+                            }),
+                        )
+                    }
+                    ox_http::HttpError::ProxyPool(m) => ox_http::HttpError::ProxyPool(m.clone()),
+                    other => panic!("test handler does not model {other:?}"),
+                })
+            }
+        }
+        let config = HttpConfig {
+            retry: Some(fast_retry()),
+            cloudflare_detect: false,
+            quality_check: true,
+            ..HttpConfig::default()
+        };
+        let client =
+            HttpClient::with_chain(Arc::new(FailingHandler(Mutex::new(Some(err)))), config);
+        let proxy = Arc::new(GoBrowserProxy::new("http://127.0.0.1:8906".to_string(), ""));
+        AppState::new(
+            Arc::new(crate::tests::MockProvider),
+            Arc::new(CookieCache::new(Duration::from_secs(300))),
+            Arc::new(client),
+            EndpointDefaults::default(),
+            ox_media::MediaConfig::default(),
+            proxy,
+        )
+    }
+
+    fn post_req() -> FetchRequest {
+        FetchRequest {
+            url: "http://1.1.1.1".into(),
+            method: Some("POST".into()),
+            body: Some("{}".into()),
+            content_type: None,
+            headers: std::collections::HashMap::new(),
+            timeout: None,
+            tls_strict: false,
+        }
+    }
+
+    /// Issue #16: when the HTTP layer fails with `HttpError::Cloudflare`,
+    /// /fetch must report `cf_detected: true` and the challenge type — the
+    /// error arm is the one that fires precisely when a challenge blocked
+    /// the fetch. Reverting the arm to hardcoded `false`/`None` turns this
+    /// RED.
+    #[tokio::test]
+    async fn fetch_error_arm_reports_cf_for_genuine_challenge() {
+        let state = state_with_error_handler(ox_http::HttpError::Cloudflare(
+            ox_http::ChallengeType::JsChallenge,
+            403,
+            "ray".into(),
+        ));
+        let (status, _, json) = fetch(
+            State(state),
+            InboundAuth::from_marker(None),
+            Json(post_req()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(json.cf_detected, "genuine CF error must classify");
+        assert_eq!(json.cf_type.as_deref(), Some("js_challenge"));
+    }
+
+    /// `CloudflareInferred` is a bare-status fallback, not a genuine
+    /// Cloudflare marker: the error arm stays `false`/`null`. The request
+    /// is a GET because the retry middleware deliberately passes an
+    /// inferred challenge on a NON-idempotent method back as the original
+    /// response (`middleware_retry.rs`) — that passthrough never reaches
+    /// the error arm at all.
+    #[tokio::test]
+    async fn fetch_error_arm_stays_false_for_inferred() {
+        let state = state_with_error_handler(ox_http::HttpError::CloudflareInferred(
+            403,
+            Box::new(HttpResponse {
+                status: 403,
+                url: "https://example.com".into(),
+                headers: Default::default(),
+                body: "blocked".into(),
+                tls_unverified_reason: None,
+            }),
+        ));
+        let req = FetchRequest {
+            method: Some("GET".into()),
+            body: None,
+            ..post_req()
+        };
+        let (status, _, json) =
+            fetch(State(state), InboundAuth::from_marker(None), Json(req)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!json.cf_detected, "inferred must not classify as CF");
+        assert_eq!(json.cf_type, None);
+    }
+
+    /// An unrelated upstream error keeps `cf_detected: false`/`cf_type: null`.
+    #[tokio::test]
+    async fn fetch_error_arm_stays_false_for_unrelated_error() {
+        let state = state_with_error_handler(ox_http::HttpError::ProxyPool("down".into()));
+        let (status, _, json) = fetch(
+            State(state),
+            InboundAuth::from_marker(None),
+            Json(post_req()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!json.cf_detected);
+        assert_eq!(json.cf_type, None);
     }
 }
