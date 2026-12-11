@@ -9,10 +9,12 @@ const LARGE_HTML_THRESHOLD: usize = 10_000;
 /// Text must be at least 3% of HTML size to be considered "real content".
 const TEXT_RATIO_THRESHOLD: f64 = 0.03;
 
-/// Markers indicating the page is a JS shell or CF challenge.
+/// CF-challenge markers: the page is a challenge interstitial, not content.
+const CF_CHALLENGE_MARKERS: &[&str] = &["challenge-platform", "_cf_chl_opt"];
+
+/// Markers indicating the page is a JS shell whose client-side render never
+/// happened: an enable-JavaScript message or an empty framework mount point.
 const JS_SHELL_MARKERS: &[&str] = &[
-    "challenge-platform",
-    "_cf_chl_opt",
     "Enable JavaScript",
     "enable JavaScript",
     "JavaScript is required",
@@ -31,9 +33,20 @@ const SPA_FRAMEWORK_MARKERS: &[&str] = &[
     "data-reactroot",           // React SSR (old)
 ];
 
+/// True when the HTML carries a structural JS-shell marker: an
+/// enable-JavaScript message or an empty framework mount point. Unlike
+/// [`needs_js_rendering`] this ignores thinness — a legitimately thin page
+/// is not a shell — so it can be used as a post-render rejection signal
+/// (issue #265). It is a marker-only signal: a server-rendered page that
+/// merely embeds a `<noscript>` enable-JS note still matches, so callers
+/// rejecting content should combine it with the extraction-quality verdict.
+pub fn has_js_shell_markers(html: &str) -> bool {
+    JS_SHELL_MARKERS.iter().any(|m| html.contains(m))
+}
+
 /// Returns true if HTML looks like a JS shell without real content.
 pub fn needs_js_rendering(html: &str) -> bool {
-    for marker in JS_SHELL_MARKERS {
+    for marker in CF_CHALLENGE_MARKERS.iter().chain(JS_SHELL_MARKERS) {
         if html.contains(marker) {
             return true;
         }

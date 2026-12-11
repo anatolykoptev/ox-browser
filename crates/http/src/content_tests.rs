@@ -278,3 +278,49 @@ fn gate_floor_is_strict_threshold() {
         "src == floor-1 must be exempt"
     );
 }
+
+// ─── ISSUE #265: SPA recovery is measurable ──────────────────────────────
+//
+// `recover_spa_content` had no metric, so its value could not be measured.
+// The attempts counter moves on every text-like extraction; the recovered
+// counter moves only when a data island or JS blob actually adds content.
+//
+// RED on revert: removing the `record_spa_recovery_attempt` /
+// `record_spa_recovery_recovered` calls from `recover_spa_content` leaves
+// both counters unmoved and both assertions fail.
+#[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
+#[test]
+fn spa_recovery_counters_move_when_recovery_adds_content() {
+    use crate::metrics::{SPA_RECOVERY_ATTEMPTS_TOTAL, SPA_RECOVERY_RECOVERED_TOTAL};
+
+    let attempts_before = SPA_RECOVERY_ATTEMPTS_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    let recovered_before = SPA_RECOVERY_RECOVERED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+
+    // A sparse DOM plus a JSON data island: DOM extraction yields almost
+    // nothing, so the island recovery pass must add content.
+    let html = r#"<html><head><title>SPA</title></head><body><div id="app"></div>
+    <script type="application/json">
+    {"fields":{"heading":"Recovered heading from the data island","description":{"content":[{"content":[{"value":"This sentence was recovered from the JSON data island, not the DOM."}]}]}}}
+    </script>
+    </body></html>"#;
+
+    let result = extract_content(html, "https://example.com", ContentFormat::Text);
+    assert!(
+        result
+            .content
+            .contains("recovered from the JSON data island"),
+        "fixture setup: the island content must be recovered; got: {:?}",
+        result.content
+    );
+
+    let attempts_after = SPA_RECOVERY_ATTEMPTS_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    let recovered_after = SPA_RECOVERY_RECOVERED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        attempts_after > attempts_before,
+        "attempts counter must move on every text-like extraction (before={attempts_before}, after={attempts_after})"
+    );
+    assert!(
+        recovered_after > recovered_before,
+        "recovered counter must move when recovery adds content (before={recovered_before}, after={recovered_after})"
+    );
+}

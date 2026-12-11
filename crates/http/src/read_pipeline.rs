@@ -281,7 +281,6 @@ async fn read_page_inner(
         }
     }
 
-    crate::metrics::record_fetch_success();
     let extracted = content::extract_content(&resp.body, &params.url, format);
     let interstitial = crate::interstitial::classify(&resp);
     let quality = quality_of(
@@ -294,6 +293,26 @@ async fn read_page_inner(
             interstitial: interstitial.as_ref(),
         },
     );
+    // Issue #265: the same shared verdict the chrome hop is judged by. A
+    // challenge or shell page is a failure with a typed reason, never a
+    // successful read — even when no chrome fallback is configured to
+    // escalate to.
+    if let Some(rejection) = hop_content_rejection(&resp.body, &quality) {
+        tracing::warn!(
+            url = %params.url,
+            reason = rejection.as_str(),
+            "direct hop rejected: fetched page is a {}, not content",
+            rejection.as_str()
+        );
+        crate::metrics::record_hop_rejected(rejection.as_str());
+        return build_error_output(
+            params,
+            "direct",
+            elapsed(start),
+            &hop_rejection_error("direct", rejection),
+        );
+    }
+    crate::metrics::record_fetch_success();
     let mut output = build_output(extracted, params, "direct", elapsed(start));
     output.quality = Some(quality);
     output.tls = resp.tls_unverified();
@@ -491,6 +510,93 @@ fn quality_of(
     })
 }
 
+/// Why a hop's page was rejected — the typed reason shared by the response
+/// error text, the `tracing` line and the
+/// `oxbrowser_read_hop_rejected_total{reason}` metric label (issue #265).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HopRejection {
+    /// A Cloudflare-style challenge page: cf-chl markers in the markup or a
+    /// challenge verdict from the extraction-quality gate.
+    Challenge,
+    /// A loading/JS shell: the markup never became content.
+    Shell,
+}
+
+impl HopRejection {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Challenge => "challenge",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+/// Upper bound of the HTML scanned for raw challenge markers. Challenge
+/// pages are small; the cap only bounds the lowercase copy on a large
+/// rendered DOM.
+const HOP_MARKER_SCAN_BYTES: usize = 256 * 1024;
+
+/// The ONE verdict every content hop's HTML/extraction is judged by
+/// (issue #265): is this a challenge page or a loading/JS shell rather than
+/// content? Called from every hop that yields content — the direct path and
+/// `chrome_fallback` — so no hop can return a challenge or a shell as a
+/// successful read. Do not copy this check per hop; extend it here.
+///
+/// Precision-first, mirroring the quality gate's own stance: a miss is
+/// acceptable, a rejected real page is not.
+///
+/// - Challenge: raw cf-chl markup markers (`_cf_chl_opt`, `cf-chl-`,
+///   `/cdn-cgi/challenge-platform`) or a `Challenge` verdict from
+///   [`crate::content_quality`]. The raw markers are needed because a
+///   chrome-rendered hop has no response headers for `detect_cloudflare`
+///   to key on, and they are the same markers the direct path's
+///   Cloudflare detection already treats as definitive at HTTP 200.
+/// - Shell: a structural JS-shell marker (empty mount point, enable-JS
+///   message) AND an `Empty` quality verdict — the verdict conjunct keeps
+///   a server-rendered page that merely embeds a `<noscript>` enable-JS
+///   note (common on React SSR pages) from being rejected — or the
+///   quality gate's own big-markup/no-text shell rule. Thinness alone is
+///   never a rejection: a thin but real page (example.com) is a
+///   successful read.
+pub(crate) fn hop_content_rejection(
+    html: &str,
+    quality: &crate::content_quality::ContentQuality,
+) -> Option<HopRejection> {
+    use crate::content_quality::Verdict;
+
+    let mut end = HOP_MARKER_SCAN_BYTES.min(html.len());
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower = html[..end].to_ascii_lowercase();
+    if lower.contains("_cf_chl_opt")
+        || lower.contains("cf-chl-")
+        || lower.contains("/cdn-cgi/challenge-platform")
+    {
+        return Some(HopRejection::Challenge);
+    }
+    if quality.verdict == Verdict::Challenge {
+        return Some(HopRejection::Challenge);
+    }
+    if quality.verdict == Verdict::Empty
+        && (quality.reason == "low_text_to_markup_ratio"
+            || crate::content_detect::has_js_shell_markers(html))
+    {
+        return Some(HopRejection::Shell);
+    }
+    None
+}
+
+/// Render the error text for a rejected hop. One shape for both hops so a
+/// caller can match the typed `hop_rejected:<reason>` token.
+fn hop_rejection_error(method: &str, rejection: HopRejection) -> String {
+    format!(
+        "read rejected: {method} hop returned a {} page, not content (hop_rejected:{})",
+        rejection.as_str(),
+        rejection.as_str()
+    )
+}
+
 /// Call go-wowa chrome/interact to fetch a JS-rendered page.
 async fn chrome_fallback(
     chrome_url: &str,
@@ -568,6 +674,26 @@ async fn chrome_fallback(
             interstitial: None,
         },
     );
+    // Issue #265: the chrome hop can render a Cloudflare challenge page or a
+    // loading shell — go-wowa executes the page's JS but cannot pass a
+    // managed challenge. That is a failure with a typed reason, never a
+    // successful read. The check is the shared one (`hop_content_rejection`)
+    // the direct path also uses.
+    if let Some(rejection) = hop_content_rejection(html, &quality) {
+        tracing::warn!(
+            url = %params.url,
+            reason = rejection.as_str(),
+            "chrome hop rejected: rendered page is a {}, not content",
+            rejection.as_str()
+        );
+        crate::metrics::record_hop_rejected(rejection.as_str());
+        return Some(build_error_output(
+            params,
+            "chrome",
+            elapsed(start),
+            &hop_rejection_error("chrome", rejection),
+        ));
+    }
     let mut output = build_output(extracted, params, "chrome", elapsed(start));
     output.quality = Some(quality);
     Some(output)

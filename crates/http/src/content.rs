@@ -401,6 +401,9 @@ pub fn extract_content(html: &str, url: &str, format: ContentFormat) -> Extracte
 /// against the existing markdown to avoid adding content already in the DOM.
 #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
 fn recover_spa_content(html: &str, content: &mut String) {
+    // Issue #265: measure the recovery's value — attempts vs recoveries.
+    crate::metrics::record_spa_recovery_attempt();
+    let len_before = content.len();
     let dom_word_count: usize = content.split_whitespace().count();
 
     // Pass 1: static JSON data islands
@@ -424,6 +427,10 @@ fn recover_spa_content(html: &str, content: &mut String) {
                 content.push_str(&js_text);
             }
         }
+    }
+
+    if content.len() > len_before {
+        crate::metrics::record_spa_recovery_recovered();
     }
 }
 

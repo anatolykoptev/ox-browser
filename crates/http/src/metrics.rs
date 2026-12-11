@@ -590,6 +590,56 @@ pub static FRONTIER_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// denominator available without double-counting).
 pub static BODY_CAP_REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// Reads rejected because a content hop returned a Cloudflare-style
+/// challenge page instead of content (issue #265), label
+/// `oxbrowser_read_hop_rejected_total{reason="challenge"}`. Incremented in
+/// `read_pipeline` at the shared `hop_content_rejection` check — the one
+/// verdict both the direct path and the chrome fallback are judged by — so
+/// a hop that renders "Just a moment…" surfaces as a typed failure here and
+/// in the response, never as a success. Each bump is also a
+/// `tracing::warn!` naming the hop, the URL and the reason.
+pub static HOP_REJECTED_CHALLENGE: AtomicU64 = AtomicU64::new(0);
+/// See [`HOP_REJECTED_CHALLENGE`] — label `reason="shell"`: the hop returned
+/// a loading/JS shell (the markup never became content).
+pub static HOP_REJECTED_SHELL: AtomicU64 = AtomicU64::new(0);
+
+/// The `oxbrowser_read_hop_rejected_total` label rows. The label values are
+/// the fixed `HopRejection::as_str` tokens; anything else is ignored.
+static HOP_REJECTED_ROWS: &[(&str, &AtomicU64)] = &[
+    ("challenge", &HOP_REJECTED_CHALLENGE),
+    ("shell", &HOP_REJECTED_SHELL),
+];
+
+/// Count one read-hop rejection. `reason` is a fixed `HopRejection` token
+/// (`challenge` / `shell`); unknown tokens are ignored.
+pub fn record_hop_rejected(reason: &str) {
+    if let Some((_, c)) = HOP_REJECTED_ROWS.iter().find(|(r, _)| *r == reason) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Times `recover_spa_content` ran its recovery passes on an extraction
+/// (issue #265). Every extraction in a text-like format invokes it, so this
+/// is the denominator for the recovery rate — compare against
+/// [`SPA_RECOVERY_RECOVERED_TOTAL`] to measure whether the QuickJS/data-island
+/// recovery is worth its cost.
+pub static SPA_RECOVERY_ATTEMPTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Times `recover_spa_content` actually added content the DOM extraction had
+/// missed (issue #265). A sustained zero here with a non-zero
+/// [`SPA_RECOVERY_ATTEMPTS_TOTAL`] means the recovery passes never pay off.
+pub static SPA_RECOVERY_RECOVERED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Record one `recover_spa_content` invocation (any outcome).
+pub fn record_spa_recovery_attempt() {
+    SPA_RECOVERY_ATTEMPTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record one `recover_spa_content` invocation that grew the extracted
+/// content.
+pub fn record_spa_recovery_recovered() {
+    SPA_RECOVERY_RECOVERED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Times the post-extraction sanity gate rejected the extracted subtree and
 /// `extract_content` fell back to the whole document (issue #110). The gate
 /// fires when the source page's visible text is above an absolute floor AND
@@ -688,6 +738,16 @@ pub fn render() -> String {
             value: BODY_CAP_REJECTIONS_TOTAL.load(Ordering::Relaxed),
         },
         Counter {
+            name: "oxbrowser_spa_recovery_attempts_total",
+            help: "Times recover_spa_content ran its data-island/QuickJS recovery passes on an extraction (issue #265). Denominator for the recovery rate.",
+            value: SPA_RECOVERY_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
+        },
+        Counter {
+            name: "oxbrowser_spa_recovery_recovered_total",
+            help: "Times recover_spa_content actually added content the DOM extraction had missed (issue #265). Compare against oxbrowser_spa_recovery_attempts_total.",
+            value: SPA_RECOVERY_RECOVERED_TOTAL.load(Ordering::Relaxed),
+        },
+        Counter {
             name: "oxbrowser_read_extraction_rejected_total",
             help: "Reads where the post-extraction sanity gate rejected the extracted subtree (visible-text ratio below threshold) and fell back to the whole document (issue #110).",
             value: READ_EXTRACTION_REJECTED_TOTAL.load(Ordering::Relaxed),
@@ -709,6 +769,12 @@ pub fn render() -> String {
             help: "CF-solver decisions, labelled by outcome. Incremented in middleware_solver at each decision branch — distinguishes a never-run solver from a failed solve from a stale-cache replay (issue #125). Labels: cache_hit, stale_evicted, attempted, solved, provider_failed, negcache_skip, block_passthrough, inferred_passthrough, post_solve_rechallenge (issue #154).",
             label: "outcome",
             rows: SOLVER_OUTCOME_ROWS,
+        },
+        LabelledCounter {
+            name: "oxbrowser_read_hop_rejected_total",
+            help: "Reads rejected because a content hop (direct fetch or chrome fallback) returned a challenge page or a loading/JS shell instead of content (issue #265), labelled by reason: challenge, shell. Incremented at the shared hop_content_rejection check in read_pipeline.",
+            label: "reason",
+            rows: HOP_REJECTED_ROWS,
         },
         LabelledCounter {
             name: "oxbrowser_tor_failures_total",
