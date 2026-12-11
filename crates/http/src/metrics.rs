@@ -20,6 +20,7 @@ use crate::cloudflare::detect_cloudflare;
 use crate::deadline::CallOutcome;
 use crate::error::HttpError;
 use crate::proxy_fallback::PROXY_DIAL_FALLBACK_TOTAL;
+use crate::read_pipeline::HopRejection;
 use crate::response::HttpResponse;
 
 /// Total read-path attempts entering `read_page_inner` (`/read`, MCP `read`,
@@ -603,19 +604,22 @@ pub static HOP_REJECTED_CHALLENGE: AtomicU64 = AtomicU64::new(0);
 /// a loading/JS shell (the markup never became content).
 pub static HOP_REJECTED_SHELL: AtomicU64 = AtomicU64::new(0);
 
-/// The `oxbrowser_read_hop_rejected_total` label rows. The label values are
-/// the fixed `HopRejection::as_str` tokens; anything else is ignored.
+/// The `oxbrowser_read_hop_rejected_total` label rows. Labels are the
+/// `HopRejection::as_str` tokens themselves (one source): a renamed token
+/// renames the exported label instead of silently dropping increments.
 static HOP_REJECTED_ROWS: &[(&str, &AtomicU64)] = &[
-    ("challenge", &HOP_REJECTED_CHALLENGE),
-    ("shell", &HOP_REJECTED_SHELL),
+    (HopRejection::Challenge.as_str(), &HOP_REJECTED_CHALLENGE),
+    (HopRejection::Shell.as_str(), &HOP_REJECTED_SHELL),
 ];
 
-/// Count one read-hop rejection. `reason` is a fixed `HopRejection` token
-/// (`challenge` / `shell`); unknown tokens are ignored.
-pub fn record_hop_rejected(reason: &str) {
-    if let Some((_, c)) = HOP_REJECTED_ROWS.iter().find(|(r, _)| *r == reason) {
-        c.fetch_add(1, Ordering::Relaxed);
-    }
+/// Count one read-hop rejection. The counter is chosen by the typed
+/// rejection, never by a string, so no caller can pass an unknown token.
+pub(crate) fn record_hop_rejected(reason: HopRejection) {
+    let counter = match reason {
+        HopRejection::Challenge => &HOP_REJECTED_CHALLENGE,
+        HopRejection::Shell => &HOP_REJECTED_SHELL,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Times `recover_spa_content` ran its recovery passes on an extraction
