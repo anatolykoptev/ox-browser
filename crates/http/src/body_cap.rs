@@ -28,6 +28,30 @@ use wreq::Response;
 
 use crate::{HttpError, metrics};
 
+/// Enforce the shared body cap for a size that is already materialised.
+///
+/// Most callers stream a body and check the running total as it grows; a
+/// WebSocket/CDP caller instead receives the page HTML as one already-decoded
+/// string. Both shapes share the same failure semantics here: increment the
+/// body-cap rejection counter, log the observed size and limit, and return
+/// [`HttpError::BodyTooLarge`].
+pub fn ensure_len_within_cap(observed: u64, max_bytes: u64, stage: &str) -> Result<(), HttpError> {
+    if observed <= max_bytes {
+        return Ok(());
+    }
+    metrics::record_body_cap_rejection();
+    tracing::warn!(
+        observed,
+        max_bytes,
+        stage,
+        "body cap rejected: observed size exceeds limit"
+    );
+    Err(HttpError::BodyTooLarge {
+        limit: max_bytes,
+        observed,
+    })
+}
+
 /// Read a response body as text, enforcing a byte cap.
 ///
 /// Stage 1: if `Content-Length` is present and exceeds `max_bytes`, reject

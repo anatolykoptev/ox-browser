@@ -618,6 +618,64 @@ pub fn record_hop_rejected(reason: &str) {
     }
 }
 
+/// Lightpanda escalation attempts that contacted the CDP endpoint. Validation
+/// skips (empty endpoint, onion target, SSRF refusal) are not attempts.
+pub static LIGHTPANDA_ATTEMPTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Lightpanda attempts whose rendered page passed the hop acceptance gate and
+/// became a successful read.
+pub static LIGHTPANDA_ACCEPTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Lightpanda attempts that failed before producing an acceptable page:
+/// connect/transport/CDP/navigation failure, timeout, missing HTML or body-cap
+/// rejection. Valid pages rejected by content or status are in the labelled
+/// rejection series below instead.
+pub static LIGHTPANDA_ERRORS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Lightpanda renders rejected because the main frame was not an HTTP 2xx,
+/// label `oxbrowser_lightpanda_rejected_total{reason="http_status"}`.
+pub static LIGHTPANDA_REJECTED_HTTP_STATUS: AtomicU64 = AtomicU64::new(0);
+/// Lightpanda renders rejected as a challenge page, either by Lightpanda's own
+/// bot-challenge diagnostic or by the shared #265 hop-output check.
+pub static LIGHTPANDA_REJECTED_CHALLENGE: AtomicU64 = AtomicU64::new(0);
+/// Lightpanda renders rejected as a loading/JS shell by the shared #265
+/// hop-output check.
+pub static LIGHTPANDA_REJECTED_SHELL: AtomicU64 = AtomicU64::new(0);
+/// Lightpanda renders rejected below the integration's minimum HTML length.
+/// The measurement corpus had silent failures at 79-406 bytes while the
+/// smallest real control page was over 1 KiB; the floor catches those silent
+/// empty renders before they can become successful reads.
+pub static LIGHTPANDA_REJECTED_TOO_SHORT: AtomicU64 = AtomicU64::new(0);
+
+static LIGHTPANDA_REJECTED_ROWS: &[(&str, &AtomicU64)] = &[
+    ("http_status", &LIGHTPANDA_REJECTED_HTTP_STATUS),
+    ("challenge", &LIGHTPANDA_REJECTED_CHALLENGE),
+    ("shell", &LIGHTPANDA_REJECTED_SHELL),
+    ("too_short", &LIGHTPANDA_REJECTED_TOO_SHORT),
+];
+
+/// Record one Lightpanda CDP attempt. Paired with exactly one terminal
+/// verdict (`accepted`, `errors` or one `rejected` row) by the read pipeline.
+pub fn record_lightpanda_attempt() {
+    LIGHTPANDA_ATTEMPTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a Lightpanda render accepted as the read result.
+pub fn record_lightpanda_accepted() {
+    LIGHTPANDA_ACCEPTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a Lightpanda transport/navigation/timeout/shape failure.
+pub fn record_lightpanda_error() {
+    LIGHTPANDA_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a rendered Lightpanda page rejected by status or content. `reason`
+/// is one of the fixed tokens in [`LIGHTPANDA_REJECTED_ROWS`].
+pub fn record_lightpanda_rejected(reason: &str) {
+    if let Some((_, c)) = LIGHTPANDA_REJECTED_ROWS.iter().find(|(r, _)| *r == reason) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Times `recover_spa_content` ran its recovery passes on an extraction
 /// (issue #265). Every extraction in a text-like format invokes it, so this
 /// is the denominator for the recovery rate — compare against
@@ -738,6 +796,21 @@ pub fn render() -> String {
             value: BODY_CAP_REJECTIONS_TOTAL.load(Ordering::Relaxed),
         },
         Counter {
+            name: "oxbrowser_lightpanda_attempts_total",
+            help: "Lightpanda escalation attempts that contacted the CDP endpoint. Validation skips are not attempts.",
+            value: LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
+        },
+        Counter {
+            name: "oxbrowser_lightpanda_accepted_total",
+            help: "Lightpanda attempts whose rendered page passed the hop acceptance gate and became the read result.",
+            value: LIGHTPANDA_ACCEPTED_TOTAL.load(Ordering::Relaxed),
+        },
+        Counter {
+            name: "oxbrowser_lightpanda_errors_total",
+            help: "Lightpanda attempts that failed before producing an acceptable page: connect, transport, CDP, navigation, timeout, missing HTML or body-cap failure.",
+            value: LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed),
+        },
+        Counter {
             name: "oxbrowser_spa_recovery_attempts_total",
             help: "Times recover_spa_content ran its data-island/QuickJS recovery passes on an extraction (issue #265). Denominator for the recovery rate.",
             value: SPA_RECOVERY_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
@@ -775,6 +848,12 @@ pub fn render() -> String {
             help: "Reads rejected because a content hop (direct fetch or chrome fallback) returned a challenge page or a loading/JS shell instead of content (issue #265), labelled by reason: challenge, shell. Incremented at the shared hop_content_rejection check in read_pipeline.",
             label: "reason",
             rows: HOP_REJECTED_ROWS,
+        },
+        LabelledCounter {
+            name: "oxbrowser_lightpanda_rejected_total",
+            help: "Lightpanda renders rejected by the escalation acceptance gate, labelled by reason: http_status (main frame not 2xx), challenge, shell, too_short. Rejected renders fall through to the next hop rather than becoming the read result.",
+            label: "reason",
+            rows: LIGHTPANDA_REJECTED_ROWS,
         },
         LabelledCounter {
             name: "oxbrowser_tor_failures_total",
@@ -909,6 +988,7 @@ pub fn render() -> String {
         out.push_str(&g.value.to_string());
         out.push('\n');
     }
+    crate::metrics_lightpanda::render_into(&mut out);
     crate::metrics_ratelimit::render_into(&mut out);
     out
 }
@@ -970,6 +1050,9 @@ mod tests {
             "oxbrowser_crawler_dedup_evicted_total",
             "oxbrowser_frontier_dropped_total",
             "oxbrowser_body_cap_rejections_total",
+            "oxbrowser_lightpanda_attempts_total",
+            "oxbrowser_lightpanda_accepted_total",
+            "oxbrowser_lightpanda_errors_total",
             "oxbrowser_read_extraction_rejected_total",
         ] {
             assert!(
@@ -1032,6 +1115,27 @@ mod tests {
                 "missing solver_outcome sample for outcome={label}: {body}"
             );
         }
+        assert!(
+            body.contains("# TYPE oxbrowser_lightpanda_rejected_total counter"),
+            "missing TYPE line for oxbrowser_lightpanda_rejected_total: {body}"
+        );
+        for label in ["http_status", "challenge", "shell", "too_short"] {
+            assert!(
+                body.lines().any(|l| l.starts_with(&format!(
+                    "oxbrowser_lightpanda_rejected_total{{reason=\"{label}\"}}"
+                ))),
+                "missing lightpanda rejection sample for reason={label}: {body}"
+            );
+        }
+        assert!(
+            body.contains("# TYPE oxbrowser_lightpanda_latency_seconds histogram"),
+            "missing TYPE line for oxbrowser_lightpanda_latency_seconds: {body}"
+        );
+        assert!(
+            body.lines()
+                .any(|l| l.starts_with("oxbrowser_lightpanda_latency_seconds_count ")),
+            "missing lightpanda latency count sample: {body}"
+        );
         for label in [
             "ok",
             "upstream_error",

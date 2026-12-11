@@ -7,11 +7,14 @@ use wreq::header::HeaderMap;
 
 use super::*;
 use crate::HttpConfig;
+use crate::cloudflare::ChallengeType;
 use crate::content::ReadParams;
+use crate::cookie_cache::CookieCache;
+use crate::cookie_provider::{CookieProvider, SolvedChallenge};
 use crate::middleware::{Handler, Request};
 use crate::render_cache::{RenderMode, RenderModeCache};
 use crate::solver_negcache::SolverNegCache;
-use crate::{HttpResponse, Result};
+use crate::{HttpError, HttpResponse, Result};
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -1146,5 +1149,1016 @@ async fn ssr_page_with_noscript_note_is_not_rejected() {
         out.error.is_none(),
         "a real SSR page with a noscript note must stay a successful read; got: {:?}",
         out.error
+    );
+}
+
+// ─── ISSUE #266: Lightpanda escalation hop ───────────────────────────────────
+//
+// These tests never contact a live Lightpanda, go-wowa or target service. The
+// Lightpanda endpoint is a local CDP-shaped WebSocket stub on 127.0.0.1; the
+// Chrome endpoint is the existing one-shot local capture server; the target
+// URL is a public IP literal so the SSRF pre-resolution in the hop cannot
+// depend on external DNS.
+
+/// Public IP literal used as the read target. An IP literal keeps the tests
+/// hermetic while passing the production SSRF validation as a public address.
+const LIGHTPANDA_TEST_TARGET: &str = "https://93.184.216.34/page";
+
+/// One-shot go-wowa response whose evaluate action is a real (if thin) HTML
+/// document. Even if the shared quality gate ever rejects it, the output
+/// method is still `chrome`; the tests' fall-through assertions key on the
+/// capture being hit, not on Chrome's extraction quality.
+const CHROME_OK_WOWA_BODY: &str = r#"{"actions":[{"action":"evaluate","data":"<html><head><title>Chrome page</title></head><body><article><p>Chrome rendered fallback content for the test page.</p></article></body></html>"}]}"#;
+
+#[derive(Clone)]
+enum LightpandaScript {
+    /// Complete the documented CDP sequence and return this HTML from
+    /// `Runtime.evaluate`.
+    Html(String),
+    /// Complete the sequence with a caller-chosen main-frame HTTP status.
+    HtmlWithStatus { html: String, status: u16 },
+    /// Complete navigation but report Lightpanda's main-frame bot-challenge
+    /// diagnostic from `LP.getPageStatus`.
+    BotChallenge,
+    /// Answer `Page.navigate` with a CDP error. Used as the fast error case;
+    /// `Hang` covers the timeout case without making the suite slow.
+    CdpError,
+    /// Never answer `Page.navigate`; the client's per-page budget must fire.
+    Hang,
+}
+
+struct LightpandaStub {
+    url: String,
+    /// One entry per `Page.navigate` command. This is the attempt count that
+    /// matters: connection handshakes and target setup are not page attempts,
+    /// while a failed/timeout render still navigated exactly once.
+    navigations: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Every CDP method received, in order. The exact-sequence assertion is
+    /// what proves the client uses the documented navigate/wait/evaluate flow
+    /// and never Lightpanda's markdown dump.
+    commands: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl LightpandaStub {
+    fn navigation_count(&self) -> usize {
+        self.navigations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn navigated_urls(&self) -> Vec<String> {
+        self.navigations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+async fn start_lightpanda_stub(script: LightpandaScript) -> LightpandaStub {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind lightpanda stub");
+    let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+    let navigations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let accept_navigations = Arc::clone(&navigations);
+    let accept_commands = Arc::clone(&commands);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let script = script.clone();
+            let navigations = Arc::clone(&accept_navigations);
+            let commands = Arc::clone(&accept_commands);
+            tokio::spawn(async move {
+                let _ = serve_lightpanda_connection(stream, script, navigations, commands).await;
+            });
+        }
+    });
+    LightpandaStub {
+        url,
+        navigations,
+        commands,
+    }
+}
+
+/// Speak just enough CDP to exercise the production client's exact command
+/// sequence. Responses are keyed by the incoming `id`; navigation events are
+/// deliberately interleaved before the `Page.navigate` response so the client
+/// proves it demultiplexes events rather than taking the next JSON message as
+/// its answer. Lifecycle completion itself is server-side (`LP.waitUntil`).
+async fn serve_lightpanda_connection(
+    stream: tokio::net::TcpStream,
+    script: LightpandaScript,
+    navigations: Arc<std::sync::Mutex<Vec<String>>>,
+    commands: Arc<std::sync::Mutex<Vec<String>>>,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use futures_util::{SinkExt as _, StreamExt as _};
+
+    let mut ws = tokio_tungstenite::accept_async(stream).await?;
+    while let Some(message) = ws.next().await {
+        let message = message?;
+        if message.is_close() {
+            break;
+        }
+        let Ok(text) = message.to_text() else {
+            continue;
+        };
+        let request: serde_json::Value = serde_json::from_str(text)?;
+        let Some(id) = request.get("id").cloned() else {
+            continue;
+        };
+        let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(method.to_owned());
+        let session_id = request.get("sessionId").cloned();
+
+        let mut error_message: Option<&'static str> = None;
+        if (method.starts_with("Page.")
+            || method.starts_with("Runtime.")
+            || method.starts_with("LP."))
+            && session_id.is_none()
+        {
+            error_message = Some("missing sessionId");
+        }
+        let result = if error_message.is_some() {
+            serde_json::Value::Null
+        } else {
+            match method {
+                "Target.createBrowserContext" => {
+                    serde_json::json!({ "browserContextId": "stub-context" })
+                }
+                "Target.createTarget" => serde_json::json!({ "targetId": "stub-target" }),
+                "Target.attachToTarget" => serde_json::json!({ "sessionId": "stub-session" }),
+                "Page.enable"
+                | "Runtime.enable"
+                | "LP.waitUntil"
+                | "Target.closeTarget"
+                | "Target.disposeBrowserContext" => serde_json::json!({}),
+                "Page.navigate" => {
+                    let url = request
+                        .get("params")
+                        .and_then(|p| p.get("url"))
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    navigations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(url);
+                    match &script {
+                        LightpandaScript::Hang => continue,
+                        LightpandaScript::CdpError => {
+                            error_message = Some("stubbed CDP navigation failure");
+                            serde_json::Value::Null
+                        }
+                        LightpandaScript::Html(_)
+                        | LightpandaScript::HtmlWithStatus { .. }
+                        | LightpandaScript::BotChallenge => {
+                            serde_json::json!({ "frameId": "stub-frame" })
+                        }
+                    }
+                }
+                "LP.getPageStatus" => {
+                    let http_status = match &script {
+                        LightpandaScript::HtmlWithStatus { status, .. } => *status,
+                        _ => 200,
+                    };
+                    let bot_challenge = if matches!(&script, LightpandaScript::BotChallenge) {
+                        serde_json::json!("cloudflare")
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    serde_json::json!({
+                        "httpStatus": http_status,
+                        "botChallenge": bot_challenge,
+                        "navigateError": null,
+                        "resourceChallenge": null
+                    })
+                }
+                "Runtime.evaluate" => match &script {
+                    LightpandaScript::Html(html)
+                    | LightpandaScript::HtmlWithStatus { html, .. } => {
+                        serde_json::json!({
+                            "result": { "type": "string", "value": html }
+                        })
+                    }
+                    // Return otherwise-acceptable article HTML behind the bot
+                    // diagnostic. If production stops honouring the diagnostic,
+                    // this render is accepted and the test fails on `method`
+                    // instead of only on a metric label.
+                    LightpandaScript::BotChallenge => serde_json::json!({
+                        "result": { "type": "string", "value": lightpanda_article_html() }
+                    }),
+                    _ => serde_json::json!({
+                        "result": { "type": "string", "value": "" }
+                    }),
+                },
+                _ => {
+                    error_message = Some("unsupported stub method");
+                    serde_json::Value::Null
+                }
+            }
+        };
+
+        // Real Lightpanda emits navigation/lifecycle events while the command
+        // is in flight. Put them in front of the response so the test proves
+        // the client matches responses by id instead of taking the next JSON
+        // message as the answer.
+        if method == "Page.navigate" && error_message.is_none() {
+            for event_method in [
+                "Page.frameStartedNavigating",
+                "Page.frameStartedLoading",
+                "Page.frameNavigated",
+            ] {
+                let mut event = serde_json::json!({
+                    "method": event_method,
+                    "params": {}
+                });
+                if let Some(session_id) = session_id.clone() {
+                    event["sessionId"] = session_id;
+                }
+                ws.send(tokio_tungstenite::tungstenite::Message::text(
+                    event.to_string(),
+                ))
+                .await?;
+            }
+        }
+
+        let mut response = if let Some(message) = error_message {
+            serde_json::json!({
+                "id": id,
+                "error": { "code": -32000, "message": message }
+            })
+        } else {
+            serde_json::json!({
+                "id": id,
+                "result": result
+            })
+        };
+        if let Some(session_id) = session_id {
+            response["sessionId"] = session_id;
+        }
+        ws.send(tokio_tungstenite::tungstenite::Message::text(
+            response.to_string(),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+fn expected_lightpanda_accept_sequence() -> Vec<String> {
+    [
+        "Target.createBrowserContext",
+        "Target.createTarget",
+        "Target.attachToTarget",
+        "Page.enable",
+        "Runtime.enable",
+        "Page.navigate",
+        "LP.waitUntil",
+        "LP.getPageStatus",
+        "Runtime.evaluate",
+        "Target.closeTarget",
+        "Target.disposeBrowserContext",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn lightpanda_article_html() -> String {
+    let paragraph =
+        "Lightpanda rendered this article with enough text to be real content. ".repeat(18);
+    format!(
+        "<html><head><title>Lightpanda article</title></head><body><article><h1>Lightpanda article</h1><p>{paragraph}</p></article></body></html>"
+    )
+}
+
+fn lightpanda_challenge_html() -> String {
+    let filler = "checking your browser before the site loads ".repeat(20);
+    format!(
+        "<!DOCTYPE html><html><head><title>Just a moment...</title><script>window._cf_chl_opt={{cvId:'3'}};</script><script src=/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1></script></head><body><h1>Verify you are human</h1><p>{filler}</p></body></html>"
+    )
+}
+
+/// Config for the insertion-point-A tests: a real render cache, the stubbed
+/// Lightpanda endpoint and (optionally) the stubbed Chrome endpoint.
+fn lightpanda_test_config(lightpanda_url: &str, chrome_render_url: Option<String>) -> HttpConfig {
+    HttpConfig {
+        lightpanda_url: Some(lightpanda_url.into()),
+        lightpanda_timeout: Duration::from_secs(2),
+        chrome_render_url,
+        render_cache: Some(Arc::new(RenderModeCache::new(Duration::from_secs(3600)))),
+        ..Default::default()
+    }
+}
+
+/// `OkHandler`'s small dummy page is below `needs_js_rendering`'s visible-text
+/// floor, so it reliably triggers insertion point A without any network.
+fn js_shell_client(config: HttpConfig) -> HttpClient {
+    HttpClient::with_handler(
+        Arc::new(OkHandler {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        config,
+    )
+}
+
+/// Drive insertion point A with the local Lightpanda and go-wowa stubs. The
+/// returned capture handle proves whether the Chrome hop was contacted.
+async fn drive_lightpanda_shell_with_chrome(
+    script: LightpandaScript,
+    adjust_config: impl FnOnce(&mut HttpConfig),
+) -> (LightpandaStub, ReadOutput, tokio::task::JoinHandle<String>) {
+    let lp = start_lightpanda_stub(script).await;
+    let (chrome, chrome_hit) = crate::wowa_auth::capture_one(CHROME_OK_WOWA_BODY).await;
+    let mut config =
+        lightpanda_test_config(&lp.url, Some(format!("{chrome}/api/v1/chrome/interact")));
+    adjust_config(&mut config);
+    let http = js_shell_client(config);
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+    (lp, out, chrome_hit)
+}
+
+/// Accepted Lightpanda HTML becomes the read result with `method =
+/// "lightpanda"`, and the more expensive Chrome hop is not contacted.
+///
+/// RED evidence: removing the insertion-point-A Lightpanda call makes the
+/// read take the pre-existing Chrome path — `out.method` is `chrome`, the
+/// first assertion fails, and the capture handle completes. Removing the
+/// acceptance return inside `lightpanda_fallback` likewise falls through to
+/// Chrome instead of producing the asserted method.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_accepted_content_returns_method_and_skips_chrome() {
+    use crate::metrics::{LIGHTPANDA_ACCEPTED_TOTAL, LIGHTPANDA_ATTEMPTS_TOTAL};
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let (chrome, chrome_hit) = crate::wowa_auth::capture_one(CHROME_OK_WOWA_BODY).await;
+    let attempts_before = LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed);
+    let accepted_before = LIGHTPANDA_ACCEPTED_TOTAL.load(Ordering::Relaxed);
+
+    let http = js_shell_client(lightpanda_test_config(
+        &lp.url,
+        Some(format!("{chrome}/api/v1/chrome/interact")),
+    ));
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(out.method, "lightpanda", "got output: {out:?}");
+    assert!(
+        out.error.is_none(),
+        "accepted lightpanda render must be a success; got: {:?}",
+        out.error
+    );
+    assert!(
+        out.content.contains("Lightpanda article"),
+        "extract_content must use the Lightpanda HTML; got: {:?}",
+        out.content
+    );
+    assert_eq!(lp.navigated_urls(), vec![LIGHTPANDA_TEST_TARGET.to_owned()]);
+    assert_eq!(
+        lp.commands(),
+        expected_lightpanda_accept_sequence(),
+        "client must use the documented CDP navigate/wait/evaluate flow, never LP.dump markdown"
+    );
+    assert!(
+        LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed) > attempts_before,
+        "attempts metric must increment"
+    );
+    assert!(
+        LIGHTPANDA_ACCEPTED_TOTAL.load(Ordering::Relaxed) > accepted_before,
+        "accepted metric must increment"
+    );
+
+    // Give any erroneous concurrent Chrome call a short chance to reach the
+    // capture server. In the correct pipeline no such call is ever started.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !chrome_hit.is_finished(),
+        "Chrome must not be called when Lightpanda is accepted"
+    );
+}
+
+/// A challenge page rendered by Lightpanda is not content: the shared #265
+/// verdict rejects it and the pipeline falls through to the Chrome hop.
+///
+/// RED evidence: removing the `hop_content_rejection` arm from
+/// `lightpanda_fallback` returns the challenge as `method = "lightpanda"` —
+/// the method assertion fails and the Chrome capture is never hit. Removing
+/// insertion point A entirely leaves the Lightpanda navigation count at zero.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_challenge_content_falls_through_to_chrome() {
+    use crate::metrics::LIGHTPANDA_REJECTED_CHALLENGE;
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_challenge_html())).await;
+    let (chrome, chrome_hit) = crate::wowa_auth::capture_one(CHROME_OK_WOWA_BODY).await;
+    let rejected_before = LIGHTPANDA_REJECTED_CHALLENGE.load(Ordering::Relaxed);
+
+    let http = js_shell_client(lightpanda_test_config(
+        &lp.url,
+        Some(format!("{chrome}/api/v1/chrome/interact")),
+    ));
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(lp.navigation_count(), 1, "Lightpanda must be tried once");
+    assert_eq!(
+        out.method, "chrome",
+        "challenge must fall through; got {out:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called")
+        .expect("capture");
+    assert!(
+        LIGHTPANDA_REJECTED_CHALLENGE.load(Ordering::Relaxed) > rejected_before,
+        "challenge rejection metric must increment"
+    );
+}
+
+/// A Lightpanda timeout is an escalation failure, not a read result: exactly
+/// one navigation is attempted and the existing Chrome hop still runs.
+///
+/// RED evidence: removing insertion point A leaves `navigation_count() == 0`;
+/// making the error arm terminal instead of fall-through yields a Lightpanda
+/// error output rather than `method = "chrome"`, failing the method
+/// assertion.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_timeout_falls_through_to_chrome() {
+    use crate::metrics::LIGHTPANDA_ERRORS_TOTAL;
+
+    let lp = start_lightpanda_stub(LightpandaScript::Hang).await;
+    let (chrome, chrome_hit) = crate::wowa_auth::capture_one(CHROME_OK_WOWA_BODY).await;
+    let errors_before = LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed);
+    let mut config =
+        lightpanda_test_config(&lp.url, Some(format!("{chrome}/api/v1/chrome/interact")));
+    config.lightpanda_timeout = Duration::from_millis(500);
+
+    let http = js_shell_client(config);
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(lp.navigation_count(), 1, "Lightpanda must be tried once");
+    assert_eq!(
+        out.method, "chrome",
+        "timeout must fall through; got {out:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called")
+        .expect("capture");
+    assert!(
+        LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed) > errors_before,
+        "timeout must increment the Lightpanda error metric"
+    );
+}
+
+/// The default OFF state is behavioural identity: an empty configured URL is
+/// not even an attempt, so no WebSocket connection or navigation reaches the
+/// endpoint. The metric assertion is what makes the branch falsifiable — a
+/// revert that removes the empty-string filter enters the hop and records an
+/// attempt even though the empty endpoint itself cannot be connected.
+///
+/// RED evidence: remove `.filter(|url| !url.is_empty())` in
+/// `lightpanda_fallback`; `LIGHTPANDA_ATTEMPTS_TOTAL` then increments and the
+/// final equality fails.
+#[tokio::test]
+#[serial_test::serial]
+async fn empty_lightpanda_url_never_contacts_endpoint() {
+    use crate::metrics::LIGHTPANDA_ATTEMPTS_TOTAL;
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let attempts_before = LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed);
+    let mut config = lightpanda_test_config("", None);
+    // Prove the pipeline itself rejects the empty string; `lightpanda_test_config`
+    // uses `Some(url)` for every non-empty test.
+    assert_eq!(config.lightpanda_url.as_deref(), Some(""));
+    config.lightpanda_timeout = Duration::from_millis(250);
+
+    let http = js_shell_client(config);
+    let _ = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        lp.navigation_count(),
+        0,
+        "empty lightpanda_url must never contact the endpoint"
+    );
+    assert_eq!(
+        LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
+        attempts_before,
+        "empty lightpanda_url is a validation skip, not an attempt"
+    );
+}
+
+/// Solver provider whose `solve` always fails, standing in for a Byparr
+/// failure without any live service.
+struct FailingSolverProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CookieProvider for FailingSolverProvider {
+    async fn solve(
+        &self,
+        _url: &str,
+        _ct: ChallengeType,
+        _authenticated: bool,
+    ) -> std::result::Result<SolvedChallenge, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("stubbed Byparr failure".into())
+    }
+}
+
+/// Base handler that always presents a genuine CF challenge. The real
+/// middleware chain runs around it, so the error passes through the solver
+/// middleware and surfaces at `read_page_inner` as the production
+/// `solver failed:` `ProxyPool` shape.
+struct AlwaysCfBaseHandler;
+
+#[async_trait]
+impl Handler for AlwaysCfBaseHandler {
+    async fn handle(&self, _req: Request) -> Result<HttpResponse> {
+        Err(HttpError::Cloudflare(
+            ChallengeType::JsChallenge,
+            503,
+            "ray-stub".into(),
+        ))
+    }
+}
+
+/// Insertion point B: when the solver provider fails, the pipeline makes one
+/// final Lightpanda attempt before giving up. The full middleware chain is
+/// real; only the base transport and the two services are stubs.
+///
+/// RED evidence: removing the solver-failure predicate or its
+/// `lightpanda_fallback` call in the `Err(e)` arm leaves the navigation count
+/// at zero and returns the direct solver error instead of `method =
+/// "lightpanda"`. Calling the helper again on a repeated solver path raises
+/// the navigation count above one.
+#[tokio::test]
+#[serial_test::serial]
+async fn solver_failure_makes_exactly_one_lightpanda_attempt() {
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn CookieProvider> = Arc::new(FailingSolverProvider {
+        calls: Arc::clone(&provider_calls),
+    });
+    let config = HttpConfig {
+        cookie_provider: Some(provider),
+        cookie_cache: Some(Arc::new(CookieCache::new(Duration::from_secs(60)))),
+        solver_negcache: Some(Arc::new(SolverNegCache::default())),
+        quality_check: false,
+        lightpanda_url: Some(lp.url.clone()),
+        lightpanda_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let http = HttpClient::with_chain(Arc::new(AlwaysCfBaseHandler), config);
+
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        provider_calls.load(Ordering::SeqCst),
+        1,
+        "one challenged read = one solve"
+    );
+    assert_eq!(
+        lp.navigation_count(),
+        1,
+        "solver failure must make exactly one Lightpanda attempt"
+    );
+    assert_eq!(out.method, "lightpanda", "got output: {out:?}");
+    assert!(
+        out.error.is_none(),
+        "accepted final Lightpanda render must rescue the read; got {:?}",
+        out.error
+    );
+}
+
+/// The other half of insertion point B: a bare inferred 403/429 anti-bot
+/// error gets the same single final Lightpanda attempt. This uses the typed
+/// middleware error shape directly; the solver-failure test above covers the
+/// real chain's inference/solver behaviour.
+///
+/// RED evidence: deleting `CloudflareInferred(403 | 429, _)` from the
+/// predicate leaves `navigation_count() == 0` and the output is the original
+/// direct error, not `method = "lightpanda"`.
+#[tokio::test]
+#[serial_test::serial]
+async fn inferred_403_makes_one_final_lightpanda_attempt() {
+    struct Inferred403Handler;
+    #[async_trait]
+    impl Handler for Inferred403Handler {
+        async fn handle(&self, req: Request) -> Result<HttpResponse> {
+            Err(HttpError::CloudflareInferred(
+                403,
+                Box::new(HttpResponse {
+                    status: 403,
+                    url: req.url,
+                    headers: HeaderMap::new(),
+                    body: "forbidden".into(),
+                    tls_unverified_reason: None,
+                }),
+            ))
+        }
+    }
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let mut config = lightpanda_test_config(&lp.url, None);
+    config.lightpanda_timeout = Duration::from_secs(2);
+    let http = HttpClient::with_handler(Arc::new(Inferred403Handler), config);
+
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        lp.navigation_count(),
+        1,
+        "inferred 403 must make one Lightpanda attempt"
+    );
+    assert_eq!(out.method, "lightpanda", "got output: {out:?}");
+    assert!(out.error.is_none(), "got error: {:?}", out.error);
+}
+
+/// Inferred 429 is the same anti-bot wall as inferred 403 and is explicitly
+/// part of insertion point B. Keeping this as its own test makes the `429`
+/// half of the production pattern falsifiable rather than incidental.
+///
+/// RED evidence: changing the predicate to `CloudflareInferred(403, _)`
+/// leaves `navigation_count() == 0` and the output is the direct 429 error,
+/// not `method = "lightpanda"`.
+#[tokio::test]
+#[serial_test::serial]
+async fn inferred_429_makes_one_final_lightpanda_attempt() {
+    struct Inferred429Handler;
+    #[async_trait]
+    impl Handler for Inferred429Handler {
+        async fn handle(&self, req: Request) -> Result<HttpResponse> {
+            Err(HttpError::CloudflareInferred(
+                429,
+                Box::new(HttpResponse {
+                    status: 429,
+                    url: req.url,
+                    headers: HeaderMap::new(),
+                    body: "rate limited".into(),
+                    tls_unverified_reason: None,
+                }),
+            ))
+        }
+    }
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let mut config = lightpanda_test_config(&lp.url, None);
+    config.lightpanda_timeout = Duration::from_secs(2);
+    let http = HttpClient::with_handler(Arc::new(Inferred429Handler), config);
+
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        lp.navigation_count(),
+        1,
+        "inferred 429 must make one Lightpanda attempt"
+    );
+    assert_eq!(out.method, "lightpanda", "got output: {out:?}");
+    assert!(out.error.is_none(), "got error: {:?}", out.error);
+}
+
+/// Insertion point B is for a solver-provider failure, not every error that
+/// happens to be transported as `ProxyPool`. The typed prefix added to the
+/// solver middleware is what keeps an ordinary proxy-pool outage from being
+/// misread as "Byparr failed".
+///
+/// RED evidence: loosening the production predicate to any
+/// `HttpError::ProxyPool` makes this test navigate Lightpanda once; the zero
+/// navigation assertion fails.
+#[tokio::test]
+#[serial_test::serial]
+async fn unrelated_proxy_pool_error_does_not_trigger_lightpanda() {
+    struct ProxyPoolHandler;
+    #[async_trait]
+    impl Handler for ProxyPoolHandler {
+        async fn handle(&self, _req: Request) -> Result<HttpResponse> {
+            Err(HttpError::ProxyPool("upstream proxy down".into()))
+        }
+    }
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let http = HttpClient::with_handler(
+        Arc::new(ProxyPoolHandler),
+        lightpanda_test_config(&lp.url, None),
+    );
+
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        lp.navigation_count(),
+        0,
+        "an unrelated ProxyPool error must not trigger the solver-failure hop"
+    );
+    assert_ne!(
+        out.method, "lightpanda",
+        "unrelated proxy failure must keep the direct error path; got {out:?}"
+    );
+}
+
+/// The fast sibling of the timeout test: a CDP command error is also an
+/// escalation failure and must not displace the existing Chrome hop.
+///
+/// RED evidence: removing insertion point A leaves `navigation_count() == 0`;
+/// returning the error as a terminal output yields `method = "lightpanda"`
+/// (or no Chrome call) instead of the asserted fall-through.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_cdp_error_falls_through_to_chrome() {
+    use crate::metrics::LIGHTPANDA_ERRORS_TOTAL;
+
+    let lp = start_lightpanda_stub(LightpandaScript::CdpError).await;
+    let (chrome, chrome_hit) = crate::wowa_auth::capture_one(CHROME_OK_WOWA_BODY).await;
+    let errors_before = LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed);
+    let http = js_shell_client(lightpanda_test_config(
+        &lp.url,
+        Some(format!("{chrome}/api/v1/chrome/interact")),
+    ));
+
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(lp.navigation_count(), 1, "Lightpanda must be tried once");
+    assert_eq!(
+        out.method, "chrome",
+        "CDP error must fall through; got {out:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called")
+        .expect("capture");
+    assert!(
+        LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed) > errors_before,
+        "CDP error must increment the Lightpanda error metric"
+    );
+}
+
+/// The length floor is an acceptance gate in its own right: a successful but
+/// tiny Lightpanda render is treated as a silent empty render and falls
+/// through, never becoming a thin successful read.
+///
+/// RED evidence: deleting the `LIGHTPANDA_MIN_HTML_BYTES` arm accepts the
+/// tiny page as `method = "lightpanda"` and the Chrome capture is never hit.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_too_short_content_falls_through_to_chrome() {
+    use crate::metrics::LIGHTPANDA_REJECTED_TOO_SHORT;
+
+    let rejected_before = LIGHTPANDA_REJECTED_TOO_SHORT.load(Ordering::Relaxed);
+    let (lp, out, chrome_hit) = drive_lightpanda_shell_with_chrome(
+        LightpandaScript::Html("<html><body><p>short</p></body></html>".into()),
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(lp.navigation_count(), 1);
+    assert_eq!(
+        out.method, "chrome",
+        "too-short render must fall through; got {out:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called")
+        .expect("capture");
+    assert!(
+        LIGHTPANDA_REJECTED_TOO_SHORT.load(Ordering::Relaxed) > rejected_before,
+        "too_short rejection metric must increment"
+    );
+}
+
+/// `LP.getPageStatus` must prove the main frame itself was an HTTP success.
+/// A 403/429 wall can still execute enough JS to look like a render; it is a
+/// rejection by status, never content.
+///
+/// RED evidence: deleting the 2xx gate accepts the article body as
+/// `method = "lightpanda"` even though the main frame was 403.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_non_2xx_status_falls_through_to_chrome() {
+    use crate::metrics::LIGHTPANDA_REJECTED_HTTP_STATUS;
+
+    let rejected_before = LIGHTPANDA_REJECTED_HTTP_STATUS.load(Ordering::Relaxed);
+    let (lp, out, chrome_hit) = drive_lightpanda_shell_with_chrome(
+        LightpandaScript::HtmlWithStatus {
+            html: lightpanda_article_html(),
+            status: 403,
+        },
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(lp.navigation_count(), 1);
+    assert_eq!(
+        out.method, "chrome",
+        "non-2xx render must fall through; got {out:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called")
+        .expect("capture");
+    assert!(
+        LIGHTPANDA_REJECTED_HTTP_STATUS.load(Ordering::Relaxed) > rejected_before,
+        "http_status rejection metric must increment"
+    );
+}
+
+/// Lightpanda's own bot-challenge diagnostic is a rejection even before the
+/// HTML is evaluated. This covers the main-frame `botChallenge` field; the
+/// shared marker test above covers challenge markup Lightpanda fails to
+/// diagnose.
+///
+/// RED evidence: deleting the `BotChallenge` arm accepts the stub's
+/// otherwise-real article body as `method = "lightpanda"` even though
+/// Lightpanda reported a bot challenge; the method assertion fails.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_bot_challenge_diagnostic_falls_through_to_chrome() {
+    use crate::metrics::LIGHTPANDA_REJECTED_CHALLENGE;
+
+    let rejected_before = LIGHTPANDA_REJECTED_CHALLENGE.load(Ordering::Relaxed);
+    let (lp, out, chrome_hit) =
+        drive_lightpanda_shell_with_chrome(LightpandaScript::BotChallenge, |_| {}).await;
+
+    assert_eq!(lp.navigation_count(), 1);
+    assert_eq!(
+        out.method, "chrome",
+        "bot challenge must fall through; got {out:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called")
+        .expect("capture");
+    assert!(
+        LIGHTPANDA_REJECTED_CHALLENGE.load(Ordering::Relaxed) > rejected_before,
+        "bot-challenge diagnostic must increment the challenge rejection metric"
+    );
+}
+
+/// The already-materialised CDP HTML string uses the same body-cap failure
+/// primitive as the streaming hops. An over-cap render is an escalation
+/// failure and falls through rather than allocating its way into a success.
+///
+/// RED evidence: deleting the `ensure_len_within_cap` call after
+/// `Runtime.evaluate` accepts the over-cap article as `method =
+/// "lightpanda"`; the method assertion and body-cap counter both fail.
+#[tokio::test]
+#[serial_test::serial]
+async fn lightpanda_over_cap_html_falls_through_to_chrome() {
+    use crate::metrics::{BODY_CAP_REJECTIONS_TOTAL, LIGHTPANDA_ERRORS_TOTAL};
+
+    let cap_rejections_before = BODY_CAP_REJECTIONS_TOTAL.load(Ordering::Relaxed);
+    let errors_before = LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed);
+    let html = lightpanda_article_html();
+    let cap = (html.len() - 1) as u64;
+    let (lp, out, chrome_hit) =
+        drive_lightpanda_shell_with_chrome(LightpandaScript::Html(html), |config| {
+            config.max_body_bytes = cap
+        })
+        .await;
+
+    assert_eq!(lp.navigation_count(), 1);
+    assert_eq!(
+        out.method, "chrome",
+        "over-cap render must fall through; got {out:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called")
+        .expect("capture");
+    assert!(
+        BODY_CAP_REJECTIONS_TOTAL.load(Ordering::Relaxed) > cap_rejections_before,
+        "over-cap CDP HTML must increment the shared body-cap counter"
+    );
+    assert!(
+        LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed) > errors_before,
+        "over-cap CDP HTML is a Lightpanda error outcome"
+    );
+}
+
+/// SSRF validation is reapplied immediately before the target is handed to
+/// the separate browser service. A private target must skip Lightpanda even
+/// though the test's mock base handler bypassed the normal middleware chain.
+///
+/// RED evidence: deleting the `validate_url` arm lets the private target
+/// through to the stub — `navigation_count()` becomes 1 and the attempts
+/// counter increments.
+#[tokio::test]
+#[serial_test::serial]
+async fn private_target_never_reaches_lightpanda() {
+    use crate::metrics::LIGHTPANDA_ATTEMPTS_TOTAL;
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let attempts_before = LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed);
+    let http = js_shell_client(lightpanda_test_config(&lp.url, None));
+
+    let _ = read_page_inner(
+        &http.with_authenticated(true),
+        &params("https://127.0.0.1:4443/private"),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        lp.navigation_count(),
+        0,
+        "private target must not reach Lightpanda"
+    );
+    assert_eq!(
+        LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
+        attempts_before,
+        "an SSRF skip is not a billable Lightpanda attempt"
+    );
+}
+
+/// Onion targets are refused before validation/resolution and are never
+/// handed to the separate browser service, matching `chrome_fallback`.
+#[tokio::test]
+#[serial_test::serial]
+async fn onion_target_never_reaches_lightpanda() {
+    use crate::metrics::LIGHTPANDA_ATTEMPTS_TOTAL;
+
+    let lp = start_lightpanda_stub(LightpandaScript::Html(lightpanda_article_html())).await;
+    let attempts_before = LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed);
+    let http = js_shell_client(lightpanda_test_config(&lp.url, None));
+
+    let _ = read_page_inner(
+        &http.with_authenticated(true),
+        &params("http://exampleabcdefghijklmnop.onion/page"),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        lp.navigation_count(),
+        0,
+        "onion target must not reach Lightpanda"
+    );
+    assert_eq!(
+        LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
+        attempts_before,
+        "an onion skip is not a billable Lightpanda attempt"
     );
 }

@@ -19,8 +19,10 @@ pub mod interstitial;
 #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
 pub mod js_eval;
 pub mod json_ld;
+mod lightpanda;
 pub mod llm;
 pub mod metrics;
+pub mod metrics_lightpanda;
 pub mod metrics_ratelimit;
 pub mod middleware;
 pub mod middleware_cloudflare;

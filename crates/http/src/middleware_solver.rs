@@ -15,6 +15,13 @@ use crate::middleware_retry::is_idempotent;
 use crate::solver_negcache::{SolverNegCache, record_solver_giveup};
 use crate::{HttpResponse, Result};
 
+/// Prefix carried by the solver middleware's provider-failure error. Kept as
+/// one constant because `HttpError::ProxyPool` is the existing solver-decision
+/// transport across module boundaries; the read pipeline must distinguish a
+/// real failed solve from an unrelated proxy-pool error without matching a
+/// second hand-written copy of the string.
+pub(crate) const SOLVER_FAILED_PREFIX: &str = "solver failed:";
+
 /// Returns a middleware that auto-solves CF challenges via a [`CookieProvider`].
 ///
 /// On `HttpError::Cloudflare` (except `Block`), calls the provider, caches
@@ -134,7 +141,7 @@ impl SolverHandler {
                 // the domain on cooldown for authenticated callers
                 // (SEC-CR-017, ox-browser#177).
                 self.negcache.record_failure(domain, req.authenticated);
-                return Err(HttpError::ProxyPool(format!("solver failed: {e}")));
+                return Err(HttpError::ProxyPool(format!("{SOLVER_FAILED_PREFIX} {e}")));
             }
         };
         // Strip the body before caching: the cache is keyed by domain while

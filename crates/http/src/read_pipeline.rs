@@ -216,6 +216,21 @@ async fn read_page_inner(
     let resp = match http.get(&params.url).await {
         Ok(r) => r,
         Err(e) => {
+            // Insertion point B (issue #266): a provider-level solver failure
+            // currently means giving up without any render attempt, and an
+            // inferred bare 403/429 is the same anti-bot shape one middleware
+            // layer earlier. Give Lightpanda exactly one chance before the
+            // existing failure/Chrome logic below. Only an accepted render
+            // returns here; a rejection or error falls through unchanged.
+            let solver_failed = matches!(&e, crate::HttpError::ProxyPool(message) if message.starts_with(crate::middleware_solver::SOLVER_FAILED_PREFIX));
+            let inferred_403_429 = matches!(&e, crate::HttpError::CloudflareInferred(403 | 429, _));
+            if (solver_failed || inferred_403_429)
+                && let Some(output) = lightpanda_fallback(config, params, format, start).await
+            {
+                crate::metrics::record_fetch_success();
+                return output;
+            }
+
             // On Cloudflare error (genuine or inferred) → check negcache; if
             // domain is on cooldown set GiveUp so the next request fast-fails
             // before reaching chrome_fallback.
@@ -269,15 +284,24 @@ async fn read_page_inner(
         );
     }
 
-    // Detect JS-only shells after a successful HTTP fetch.
-    if crate::content_detect::needs_js_rendering(&resp.body)
-        && let (Some(cache), Some(url)) = (&render_cache, &chrome_url)
-    {
-        tracing::info!(domain = %domain, "JS shell detected → marking Chrome, retrying via Chrome fallback");
-        cache.set(&domain, RenderMode::Chrome);
-        if let Some(output) = chrome_fallback(url, &chrome_secret, params, format, start).await {
+    // Detect JS-only shells after a successful HTTP fetch. Insertion point A
+    // (issue #266): Lightpanda is the first render escalation because it is
+    // much cheaper than Chrome; only an accepted render returns here. On any
+    // rejection/error the Chrome escalation below is exactly the pre-Lightpanda
+    // behaviour.
+    if crate::content_detect::needs_js_rendering(&resp.body) {
+        if let Some(output) = lightpanda_fallback(config, params, format, start).await {
             crate::metrics::record_fetch_success();
             return output;
+        }
+        if let (Some(cache), Some(url)) = (&render_cache, &chrome_url) {
+            tracing::info!(domain = %domain, "JS shell detected → marking Chrome, retrying via Chrome fallback");
+            cache.set(&domain, RenderMode::Chrome);
+            if let Some(output) = chrome_fallback(url, &chrome_secret, params, format, start).await
+            {
+                crate::metrics::record_fetch_success();
+                return output;
+            }
         }
     }
 
@@ -595,6 +619,111 @@ fn hop_rejection_error(method: &str, rejection: HopRejection) -> String {
         rejection.as_str(),
         rejection.as_str()
     )
+}
+
+/// Minimum rendered HTML size accepted from Lightpanda. This is an escalation
+/// gate, not a general content-quality rule: the 2026-12 measurement corpus
+/// had silent Lightpanda failures returning 79-406 bytes with exit success
+/// while the smallest real control page was over 1 KiB. 512 bytes sits below
+/// that control and above every observed silent shell. A thin real page that
+/// trips it is not lost — it falls through to the Chrome hop.
+const LIGHTPANDA_MIN_HTML_BYTES: usize = 512;
+
+/// Try the Lightpanda escalation hop. `Some` only means ACCEPTED: every
+/// rejection or error returns `None` so the caller can continue to the same
+/// fallback it would have used without Lightpanda. Unlike `chrome_fallback`
+/// this helper is not terminal, so a rejected render never becomes the
+/// response error merely because Lightpanda was tried first.
+async fn lightpanda_fallback(
+    config: &crate::HttpConfig,
+    params: &ReadParams,
+    format: ContentFormat,
+    start: Instant,
+) -> Option<ReadOutput> {
+    let endpoint = config
+        .lightpanda_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())?;
+
+    // Lightpanda fetches outside Tor: an onion name sent there is a leak and
+    // the render could not resolve it anyway. Same rule as chrome_fallback.
+    if crate::tor::is_onion_url(&params.url) {
+        return None;
+    }
+    // The target is handed to a third-party browser service, so re-apply the
+    // same pre-resolve SSRF validation every other outbound hop receives. A
+    // validation failure skips Lightpanda; it is not an escalation error.
+    if let Err(e) = crate::middleware_ssrf::validate_url(&params.url) {
+        tracing::warn!(url = %params.url, error = %e, "lightpanda hop skipped: target failed SSRF validation");
+        return None;
+    }
+
+    crate::metrics::record_lightpanda_attempt();
+    let lightpanda_start = Instant::now();
+    let rendered = crate::lightpanda::render_html(
+        endpoint,
+        &params.url,
+        config.lightpanda_timeout,
+        config.max_body_bytes,
+    )
+    .await;
+    crate::metrics_lightpanda::record_latency(lightpanda_start.elapsed());
+
+    let html = match rendered {
+        Ok(html) => html,
+        Err(crate::lightpanda::LightpandaError::HttpStatus(status)) => {
+            crate::metrics::record_lightpanda_rejected("http_status");
+            tracing::info!(url = %params.url, status, "lightpanda hop rejected: main frame was not HTTP 2xx");
+            return None;
+        }
+        Err(crate::lightpanda::LightpandaError::BotChallenge(challenge)) => {
+            crate::metrics::record_lightpanda_rejected("challenge");
+            tracing::info!(url = %params.url, challenge = %challenge, "lightpanda hop rejected: bot challenge reported");
+            return None;
+        }
+        Err(e) => {
+            crate::metrics::record_lightpanda_error();
+            tracing::warn!(url = %params.url, kind = e.kind(), error = %e, "lightpanda hop failed");
+            return None;
+        }
+    };
+
+    if html.len() < LIGHTPANDA_MIN_HTML_BYTES {
+        crate::metrics::record_lightpanda_rejected("too_short");
+        tracing::info!(url = %params.url, bytes = html.len(), floor = LIGHTPANDA_MIN_HTML_BYTES, "lightpanda hop rejected: rendered HTML below length floor");
+        return None;
+    }
+
+    let extracted = content::extract_content(&html, &params.url, format);
+    let quality = quality_of(
+        &extracted,
+        format,
+        PageMeta {
+            // `render_html` has already required a 2xx main-frame status. The
+            // exact 2xx value makes no difference to content_quality, whose
+            // status rules key only on 401/403/429/404/410.
+            status: 200,
+            url: &params.url,
+            html: &html,
+            interstitial: None,
+        },
+    );
+    if let Some(rejection) = hop_content_rejection(&html, &quality) {
+        crate::metrics::record_lightpanda_rejected(rejection.as_str());
+        tracing::info!(
+            url = %params.url,
+            reason = rejection.as_str(),
+            "lightpanda hop rejected: rendered page is a {}, not content",
+            rejection.as_str()
+        );
+        return None;
+    }
+
+    crate::metrics::record_lightpanda_accepted();
+    let mut output = build_output(extracted, params, "lightpanda", elapsed(start));
+    output.quality = Some(quality);
+    Some(output)
 }
 
 /// Call go-wowa chrome/interact to fetch a JS-rendered page.
