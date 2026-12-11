@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.10.2](https://github.com/anatolykoptev/ox-browser/compare/v0.10.1...v0.10.2) (2026-12-11)
+
+
+### Added
+
+* **read:** Lightpanda escalation hop ([#266](https://github.com/anatolykoptev/ox-browser/issues/266)) ([#271](https://github.com/anatolykoptev/ox-browser/issues/271)) ([1cfe24d](https://github.com/anatolykoptev/ox-browser/commit/1cfe24dcc136ecf46b9e3f3d0519e40045a0708f))
+* **read:** LIGHTPANDA_URL env fallback for the Lightpanda endpoint ([#266](https://github.com/anatolykoptev/ox-browser/issues/266)) ([#273](https://github.com/anatolykoptev/ox-browser/issues/273)) ([69abc21](https://github.com/anatolykoptev/ox-browser/commit/69abc2167d207139091a1c87225141c6362c2729))
+
+
+### Fixed
+
+* **fetch:** report cf_detected and cf_type from a Cloudflare error ([#264](https://github.com/anatolykoptev/ox-browser/issues/264)) ([74ef522](https://github.com/anatolykoptev/ox-browser/commit/74ef522a1c09ad9156b6a10922151f0c5fcd7c49))
+* **mcp:** stop advertising the html argument the read tool rejects ([#262](https://github.com/anatolykoptev/ox-browser/issues/262)) ([7b47b8a](https://github.com/anatolykoptev/ox-browser/commit/7b47b8a970c6939f6da576e730a685588a2f6c70))
+* **read:** reject challenge pages and JS shells from every hop ([#265](https://github.com/anatolykoptev/ox-browser/issues/265)) ([#267](https://github.com/anatolykoptev/ox-browser/issues/267)) ([fc5d2a0](https://github.com/anatolykoptev/ox-browser/commit/fc5d2a05906856f430ebab7e4e19cf7ba6867a71))
+
 ## [0.10.1](https://github.com/anatolykoptev/ox-browser/compare/v0.10.0...v0.10.1) (2026-12-03)
 
 
