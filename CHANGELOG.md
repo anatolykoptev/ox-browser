@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.3](https://github.com/anatolykoptev/ox-browser/compare/v0.10.2...v0.10.3) (2026-12-11)
+
+
+### Fixed
+
+* **read:** judge a challenge stub by markup without inline script bodies ([#269](https://github.com/anatolykoptev/ox-browser/issues/269)) ([#274](https://github.com/anatolykoptev/ox-browser/issues/274)) ([e2ef59c](https://github.com/anatolykoptev/ox-browser/commit/e2ef59c9993d1364aa47d7dcd671ac636a940417))
+
 ## [0.10.2](https://github.com/anatolykoptev/ox-browser/compare/v0.10.1...v0.10.2) (2026-12-11)
 
 
