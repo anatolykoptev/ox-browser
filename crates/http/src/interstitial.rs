@@ -354,8 +354,20 @@ static CF_CHALLENGE_WIDGET_TAG: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"<(?:div|span|form|iframe|main|section|button|input)\b[^>]*(?:cf-turnstile|turnstile-wrapper)"#)
         .expect("static regex")
 });
+/// Inline `<script>`/`<style>` blocks, capturing the opening and closing tags
+/// so a replacement with `$1$2` keeps the skeleton — including a script's
+/// `src` — and removes only the body.
 static SCRIPT_BLOCK: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").expect("static regex"));
+    Lazy::new(|| Regex::new(r"(?is)(<script\b[^>]*>).*?(</script\s*>)").expect("static regex"));
+static STYLE_BLOCK: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)(<style\b[^>]*>).*?(</style\s*>)").expect("static regex"));
+
+/// Cloudflare challenge-config markers. They are assigned inside an inline
+/// `<script>` body (`window._cf_chl_opt = {...}`), so they are also scanned
+/// for in the bounded raw prefix: removing script bodies to measure the stub
+/// must not erase the config evidence a small challenge page has always been
+/// judged by.
+const CF_INLINE_CONFIG_MARKERS: &[&str] = &["_cf_chl_opt", "__cf$cv$params"];
 
 /// Whether `html` has the corroborated shape of a Cloudflare challenge page,
 /// without relying on response headers. This is the ONE body-only challenge
@@ -366,26 +378,36 @@ static SCRIPT_BLOCK: Lazy<Regex> =
 ///
 /// - the page must be little more than the challenge stub (small markup and
 ///   little visible text), so a full article that embeds Cloudflare's beacon
-///   is never caught;
+///   is never caught. Inline `<script>`/`<style>` bodies do not count toward
+///   the markup size and are not scanned for artifacts: a stub whose bytes
+///   are mostly one inline bundle (#269) is judged by the remaining markup
+///   skeleton — opening tags kept, so external `src` URLs still count as
+///   evidence — not by its raw length, and evidence placed after a huge
+///   inline bundle falls inside the scan window instead of past it;
 /// - challenge-page DOM structure (a cf-chl container, `challenge-error-text`,
 ///   a challenge form/iframe) is sufficient on such a stub;
 /// - otherwise the interstitial title must be corroborated by an independent
 ///   Cloudflare artifact (`_cf_chl_opt`, the challenge-platform beacon or a
 ///   Turnstile widget). A marker string alone is never sufficient, and neither
-///   is the title alone.
+///   is the title alone. The exception to the body-stripped scan is the
+///   challenge config itself (`_cf_chl_opt`, `__cf$cv$params`), which lives
+///   inside an inline body by design and is still scanned for in the bounded
+///   raw prefix (see [`CF_INLINE_CONFIG_MARKERS`]).
 pub(crate) fn corroborated_challenge_html(html: &str) -> bool {
-    let little_real_content = html.len() <= STUB_MAX_BYTES
+    let without_script_bodies = SCRIPT_BLOCK.replace_all(html, "$1$2");
+    let markup = STYLE_BLOCK.replace_all(&without_script_bodies, "$1$2");
+    let little_real_content = markup.len() <= STUB_MAX_BYTES
         && crate::content_detect::visible_text_len(html) <= STUB_MAX_VISIBLE_CHARS;
     if !little_real_content {
         return false;
     }
 
-    let mut end = SCAN_LIMIT.min(html.len());
-    while !html.is_char_boundary(end) {
+    let mut end = SCAN_LIMIT.min(markup.len());
+    while !markup.is_char_boundary(end) {
         end -= 1;
     }
-    let lower = html[..end].to_ascii_lowercase();
-    let artifact = [
+    let lower = markup[..end].to_ascii_lowercase();
+    let mut artifact = [
         "_cf_chl_opt",
         "cdn-cgi/challenge-platform",
         "__cf$cv$params",
@@ -394,14 +416,23 @@ pub(crate) fn corroborated_challenge_html(html: &str) -> bool {
     ]
     .iter()
     .any(|m| lower.contains(m));
-    let without_scripts = SCRIPT_BLOCK.replace_all(&lower, " ");
+    if !artifact {
+        let mut raw_end = SCAN_LIMIT.min(html.len());
+        while !html.is_char_boundary(raw_end) {
+            raw_end -= 1;
+        }
+        let raw_lower = html[..raw_end].to_ascii_lowercase();
+        artifact = CF_INLINE_CONFIG_MARKERS
+            .iter()
+            .any(|m| raw_lower.contains(m));
+    }
 
-    if CF_CHALLENGE_STRUCTURE_TAG.is_match(&without_scripts) {
+    if CF_CHALLENGE_STRUCTURE_TAG.is_match(&lower) {
         return true;
     }
 
-    let titled = CF_CHALLENGE_TITLE.is_match(html);
-    titled && (artifact || CF_CHALLENGE_WIDGET_TAG.is_match(&without_scripts))
+    let titled = CF_CHALLENGE_TITLE.is_match(&markup);
+    titled && (artifact || CF_CHALLENGE_WIDGET_TAG.is_match(&lower))
 }
 
 /// Classify a response as an interstitial. `None` means "ordinary response".
@@ -1121,6 +1152,72 @@ mod tests {
     fn status_405_is_not_a_blocking_status() {
         let h = [("x-amzn-waf-action", "challenge")];
         assert!(classify(&resp(405, "x", &h)).is_none());
+    }
+
+    // ─── Inline-script-inflated challenge stubs (issue #269) ────────────────
+    //
+    // A captured production challenge page was ~687 KB of HTML, almost all of
+    // it ONE inline `<script>` bundle in `<head>`, with the challenge-platform
+    // and Turnstile includes after that bundle and an empty body. Judged by
+    // raw length and a raw scan window it was never a stub and its artifacts
+    // sat past the window, so `/read` returned "Just a moment..." as content.
+
+    /// One inline script body far larger than both the stub byte budget and
+    /// the scan window. The filler carries no marker strings.
+    fn huge_inline_script() -> String {
+        format!("<script>{}</script>", "x".repeat(600 * 1024 + 1024))
+    }
+
+    const CHALLENGE_INCLUDES: &str = r#"<script src="https://www.example.test/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=abc123"></script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"></script>"#;
+
+    #[test]
+    fn challenge_stub_inflated_by_inline_script_is_corroborated() {
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title>{inline}{includes}</head><body></body></html>"#,
+            inline = huge_inline_script(),
+            includes = CHALLENGE_INCLUDES,
+        );
+        assert!(
+            html.len() > 600 * 1024,
+            "fixture must dwarf the stub budget"
+        );
+        assert!(
+            corroborated_challenge_html(&html),
+            "a stub inflated by one inline bundle, with the challenge includes after it, is a challenge"
+        );
+    }
+
+    #[test]
+    fn long_article_with_challenge_includes_and_inline_script_is_not_a_challenge() {
+        // Over 16 KiB of visible text: the little-real-content gate rejects
+        // the challenge verdict no matter which artifacts the page embeds.
+        let article = "<p>The committee reviewed the annual report and discussed the budget in detail before recommending changes to operators.</p>\n"
+            .repeat(300);
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title>{inline}{includes}</head><body><article>{article}</article></body></html>"#,
+            inline = huge_inline_script(),
+            includes = CHALLENGE_INCLUDES,
+        );
+        assert!(
+            crate::content_detect::visible_text_len(&html) > 16 * 1024,
+            "fixture must carry over 16 KiB of visible text"
+        );
+        assert!(
+            !corroborated_challenge_html(&html),
+            "a full article that embeds the challenge includes is not a challenge"
+        );
+    }
+
+    #[test]
+    fn title_and_large_inline_script_without_artifact_is_not_a_challenge() {
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title>{inline}</head><body></body></html>"#,
+            inline = huge_inline_script(),
+        );
+        assert!(
+            !corroborated_challenge_html(&html),
+            "the title alone never corroborates a challenge"
+        );
     }
 
     #[test]
