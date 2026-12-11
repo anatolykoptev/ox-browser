@@ -86,6 +86,19 @@ chromium_timeout_secs = 30
 # default_timeout_secs = 15       # /fetch endpoint default
 # smart_timeout_secs = 30          # /fetch-smart endpoint default
 
+[read]
+# Lightpanda escalation hop for JS-rendered/challenge pages. Empty/unset =
+# disabled (the default; no behaviour change). Point at a separate
+# `lightpanda serve` CDP endpoint, normally ws://lightpanda:9222; an http(s)
+# service base URL is accepted and normalised to ws(s).
+# WARNING: the Lightpanda sidecar MUST run with isolated egress — its own
+# network, with private/reserved ranges rejected there (firewall or egress
+# proxy). ox-browser only re-checks the main-frame landing URL, after
+# Lightpanda has already followed redirects and fetched subresources; that
+# check is defence in depth, not the egress boundary.
+# lightpanda_url = ""
+# lightpanda_timeout_secs = 10
+
 [images]
 # default_max_results = 10         # /images/search default
 # default_min_width = 400          # /images/extract min width (px)

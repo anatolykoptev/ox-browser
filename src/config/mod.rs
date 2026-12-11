@@ -13,6 +13,7 @@
 //! - `log` — log level
 //! - `fetch` — default timeouts for fetch endpoints
 //! - `images` — image search/extraction defaults
+//! - `read` — `/read` escalation hops
 
 mod cache;
 mod chrome;
@@ -25,6 +26,7 @@ mod log;
 mod media;
 mod proxy;
 mod ratelimit;
+mod read;
 mod retry;
 mod server;
 mod solver;
@@ -42,6 +44,7 @@ pub use log::LogSection;
 pub use media::MediaSection;
 pub use proxy::ProxySection;
 pub use ratelimit::RatelimitSection;
+pub use read::ReadSection;
 pub use retry::RetrySection;
 pub use server::ServerSection;
 pub use solver::SolverSection;
@@ -74,6 +77,7 @@ pub struct ServerConfig {
     pub media: MediaSection,
     pub ratelimit: RatelimitSection,
     pub chrome: ChromeSection,
+    pub read: ReadSection,
 }
 
 impl ServerConfig {
@@ -216,6 +220,8 @@ pub fn build_http_config(config: &ServerConfig) -> HttpConfig {
         profile: config.http.profile(),
         retry: Some(config.retry.to_retry_config()),
         residential_proxy: config.proxy.residential_url.clone(),
+        lightpanda_url: non_blank(config.read.lightpanda_url.clone()),
+        lightpanda_timeout: Duration::from_secs(config.read.lightpanda_timeout_secs),
         ..Default::default()
     }
 }
@@ -294,6 +300,8 @@ mod tests {
         assert_eq!(cfg.images.default_min_width, 400);
         assert_eq!(cfg.images.min_dimension, 200);
         assert_eq!(cfg.images.rrf_k, 60.0);
+        assert!(cfg.read.lightpanda_url.is_none());
+        assert_eq!(cfg.read.lightpanda_timeout_secs, 10);
     }
 
     #[test]
@@ -336,6 +344,10 @@ detect = false
 
 [log]
 level = "debug"
+
+[read]
+lightpanda_url = "ws://lightpanda:9222"
+lightpanda_timeout_secs = 7
 "#;
         let cfg: ServerConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.server.port, 9000);
@@ -352,6 +364,22 @@ level = "debug"
         assert_eq!(cfg.solver.byparr_timeout_secs, 120);
         assert!(!cfg.cloudflare.detect);
         assert_eq!(cfg.log.level, "debug");
+        assert_eq!(
+            cfg.read.lightpanda_url.as_deref(),
+            Some("ws://lightpanda:9222")
+        );
+        assert_eq!(cfg.read.lightpanda_timeout_secs, 7);
+    }
+
+    /// A typo in `[read]` must fail loudly, not silently run on the default
+    /// (same stance as `[ratelimit]` rules).
+    #[test]
+    fn unknown_read_key_is_rejected() {
+        let r: Result<ServerConfig, _> = toml::from_str("[read]\nlightpanda_timeouts_secs = 3\n");
+        assert!(
+            r.is_err(),
+            "a typo'd [read] key must not be silently ignored"
+        );
     }
 
     #[test]
@@ -406,6 +434,19 @@ port = 9999
         assert!(http.cloudflare_detect);
         assert!(!http.debug);
         assert!(http.retry.is_some());
+        assert!(http.lightpanda_url.is_none());
+        assert_eq!(http.lightpanda_timeout, Duration::from_secs(10));
+    }
+
+    /// Empty/whitespace `lightpanda_url` is the documented OFF state. This
+    /// guard pins the config-loader branch itself; the pipeline test proves
+    /// the disabled hop is never contacted end to end.
+    #[test]
+    fn blank_lightpanda_url_builds_as_disabled() {
+        let mut cfg = ServerConfig::default();
+        cfg.read.lightpanda_url = Some("  \t".into());
+        let http = build_http_config(&cfg);
+        assert!(http.lightpanda_url.is_none());
     }
 
     #[test]

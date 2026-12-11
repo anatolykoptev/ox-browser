@@ -57,6 +57,21 @@ pub struct HttpConfig {
     /// Sent as `X-Internal-Secret` on chrome-render calls (see
     /// [`crate::wowa_auth`]); empty = none.
     pub chrome_render_secret: String,
+    /// Lightpanda CDP endpoint (`ws://host:9222`, or an `http(s)` service base
+    /// URL normalised to WebSocket). `None` or an empty configured value means
+    /// the escalation hop is disabled; this is the default and causes no
+    /// behaviour change.
+    ///
+    /// The Lightpanda sidecar MUST run with isolated egress: its own
+    /// network, with private/reserved ranges rejected at that network
+    /// (firewall or egress proxy). ox-browser's landing-URL check only
+    /// sees the main frame, and only AFTER Lightpanda has already followed
+    /// redirects and fetched subresources — it is defence in depth, not
+    /// the egress boundary.
+    pub lightpanda_url: Option<String>,
+    /// Whole per-page Lightpanda budget: connect, navigation, network-idle
+    /// wait, HTML evaluation and target cleanup. Default: 10 seconds.
+    pub lightpanda_timeout: Duration,
     /// Per-domain render mode cache (shared, thread-safe).
     pub render_cache: Option<Arc<crate::render_cache::RenderModeCache>>,
     /// Solver negative cache — shared with the solver middleware so read_pipeline
@@ -101,6 +116,8 @@ impl Default for HttpConfig {
             quality_check: true,
             chrome_render_url: None,
             chrome_render_secret: String::new(),
+            lightpanda_url: None,
+            lightpanda_timeout: Duration::from_secs(10),
             render_cache: None,
             solver_negcache: None,
             max_body_bytes: 50 * 1024 * 1024, // 50 MB — see field doc
