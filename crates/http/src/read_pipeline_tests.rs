@@ -919,3 +919,348 @@ async fn chrome_fallback_secret_gated_on_authentication() {
         "anonymous /read fallback must NOT carry the fleet secret"
     );
 }
+
+// ─── ISSUE #265: a chrome hop that renders a challenge or a shell is a
+//     failure, never a successful read ────────────────────────────────────
+//
+// The go-wowa stub (`wowa_auth::capture_one`) answers the chrome/interact
+// POST with a rendered DOM that IS a Cloudflare challenge page (or, in the
+// second test, a loading/JS shell). Before the fix, `chrome_fallback`
+// extracted that page and returned it as a successful read with
+// `method = "chrome"` — the silent failure the Lightpanda measurement
+// caught on 5 of 60 public URLs.
+//
+// RED evidence: removing the `hop_content_rejection` check from
+// `chrome_fallback` makes the stubbed challenge/shell page flow through as
+// `Some(success output)` — `out.error` is `None` and the first assertion of
+// each test fails.
+
+/// go-wowa stub body: the evaluate action returns a rendered Cloudflare
+/// managed-challenge page ("Just a moment…" + `_cf_chl_opt` markers).
+const CF_CHALLENGE_WOWA_BODY: &str = r#"{"actions":[{"action":"evaluate","data":"<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><div class=\"cf-chl-widget\"><script>window._cf_chl_opt={cvId: '3'};</script><script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1\"></script><h1>Verify you are human</h1></div></body></html>"}]}"#;
+
+/// go-wowa stub body: the evaluate action returns a loading/JS shell — an
+/// empty framework mount point whose client-side render never happened.
+const JS_SHELL_WOWA_BODY: &str = r#"{"actions":[{"action":"evaluate","data":"<html><head><title>My App</title></head><body><div id=\"root\"></div><script src=\"/static/app.js\"></script></body></html>"}]}"#;
+
+/// go-wowa stub body: the evaluate action returns ordinary rendered content.
+const CHROME_CONTENT_WOWA_BODY: &str = r#"{"actions":[{"action":"evaluate","data":"<html><head><title>Rendered article</title></head><body><article><p>Rendered chrome content with enough words to be real.</p></article></body></html>"}]}"#;
+
+/// Drive `read_page_inner` with the render cache pre-set to `Chrome` for
+/// `example.com` and the chrome endpoint pointing at a one-shot go-wowa
+/// stub answering with `wowa_body`.
+async fn read_via_stubbed_chrome(wowa_body: &'static str) -> ReadOutput {
+    let (wowa, _capture) = crate::wowa_auth::capture_one(wowa_body).await;
+    let rc = Arc::new(RenderModeCache::new(Duration::from_secs(3600)));
+    rc.set("example.com", RenderMode::Chrome);
+    let cfg = HttpConfig {
+        chrome_render_url: Some(format!("{wowa}/api/v1/chrome/interact")),
+        chrome_render_secret: "wowa-secret".into(),
+        render_cache: Some(rc),
+        ..Default::default()
+    };
+    let http = HttpClient::with_handler(
+        Arc::new(OkHandler {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        cfg,
+    );
+    read_page_inner(
+        &http.with_authenticated(true),
+        &params("https://example.com/p"),
+        &[],
+    )
+    .await
+}
+
+/// A chrome hop that renders a Cloudflare challenge page MUST yield a
+/// non-success read with the typed `hop_rejected:challenge` reason, and the
+/// rejection must be counted under `oxbrowser_read_hop_rejected_total
+/// {reason="challenge"}`.
+///
+/// RED when the check is removed from the chrome path: `chrome_fallback`
+/// returns the challenge page as a success — `out.error` is `None` and the
+/// first assertion fails.
+#[tokio::test]
+async fn chrome_hop_cf_challenge_is_rejected_not_a_successful_read() {
+    use crate::metrics::HOP_REJECTED_CHALLENGE;
+
+    let rejected_before = HOP_REJECTED_CHALLENGE.load(Ordering::Relaxed);
+    let success_before = crate::metrics::FETCH_SUCCESS_TOTAL.load(Ordering::Relaxed);
+
+    let out = read_via_stubbed_chrome(CF_CHALLENGE_WOWA_BODY).await;
+
+    assert!(
+        out.error.is_some(),
+        "a chrome-rendered CF challenge must NOT be a successful read; got content: {:?}",
+        out.content
+    );
+    let err = out.error.as_deref().unwrap();
+    assert!(
+        err.contains("hop_rejected:challenge"),
+        "error must carry the typed hop_rejected:challenge reason; got: {err}"
+    );
+    assert_eq!(out.method, "chrome", "the failing hop is the chrome hop");
+
+    let rejected_after = HOP_REJECTED_CHALLENGE.load(Ordering::Relaxed);
+    assert!(
+        rejected_after > rejected_before,
+        "hop rejection must be counted (before={rejected_before}, after={rejected_after})"
+    );
+    let success_after = crate::metrics::FETCH_SUCCESS_TOTAL.load(Ordering::Relaxed);
+    assert_eq!(
+        success_after, success_before,
+        "a rejected chrome hop must not count as a fetch success (before={success_before}, after={success_after})"
+    );
+}
+
+/// A chrome hop that renders a loading/JS shell MUST yield a non-success
+/// read with the typed `hop_rejected:shell` reason.
+///
+/// RED when the check is removed from the chrome path: the shell is
+/// returned as a successful read — `out.error` is `None` and the first
+/// assertion fails.
+#[tokio::test]
+async fn chrome_hop_js_shell_is_rejected_not_a_successful_read() {
+    use crate::metrics::HOP_REJECTED_SHELL;
+
+    let rejected_before = HOP_REJECTED_SHELL.load(Ordering::Relaxed);
+
+    let out = read_via_stubbed_chrome(JS_SHELL_WOWA_BODY).await;
+
+    assert!(
+        out.error.is_some(),
+        "a chrome-rendered JS shell must NOT be a successful read; got content: {:?}",
+        out.content
+    );
+    let err = out.error.as_deref().unwrap();
+    assert!(
+        err.contains("hop_rejected:shell"),
+        "error must carry the typed hop_rejected:shell reason; got: {err}"
+    );
+
+    let rejected_after = HOP_REJECTED_SHELL.load(Ordering::Relaxed);
+    assert!(
+        rejected_after > rejected_before,
+        "shell rejection must be counted (before={rejected_before}, after={rejected_after})"
+    );
+}
+
+/// The SAME shared check judges the direct path: a direct fetch returning a
+/// CF challenge body (in a shape the middleware chain does not catch — a
+/// 200 without the `server: cloudflare` header `detect_cloudflare` keys
+/// on) is a typed failure, not a successful read.
+#[tokio::test]
+async fn direct_hop_cf_challenge_body_is_rejected() {
+    struct ChallengeHandler;
+    #[async_trait]
+    impl Handler for ChallengeHandler {
+        async fn handle(&self, req: Request) -> Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 200,
+                url: req.url,
+                headers: HeaderMap::new(),
+                body: "<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={};</script></body></html>".into(),
+                tls_unverified_reason: None,
+            })
+        }
+    }
+    let http = HttpClient::with_handler(Arc::new(ChallengeHandler), config_with(None, None));
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params("https://challenged.test/p"),
+        &[],
+    )
+    .await;
+    assert!(
+        out.error.is_some(),
+        "a direct CF challenge page must NOT be a successful read"
+    );
+    assert!(
+        out.error
+            .as_deref()
+            .unwrap()
+            .contains("hop_rejected:challenge"),
+        "got: {:?}",
+        out.error
+    );
+}
+
+/// Precision guard: a thin but real page is NOT a shell. example.com-style
+/// content (under the `needs_js_rendering` 200-visible-char floor, no shell
+/// markers) must still read successfully — thinness alone never rejects.
+#[tokio::test]
+async fn thin_real_page_is_not_rejected() {
+    struct ThinHandler;
+    #[async_trait]
+    impl Handler for ThinHandler {
+        async fn handle(&self, req: Request) -> Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 200,
+                url: req.url,
+                headers: HeaderMap::new(),
+                body: "<html><head><title>Example Domain</title></head><body><h1>Example Domain</h1><p>This domain is for use in illustrative examples in documents. You may use this domain in literature without prior coordination or asking for permission.</p></body></html>".into(),
+                tls_unverified_reason: None,
+            })
+        }
+    }
+    let http = HttpClient::with_handler(Arc::new(ThinHandler), config_with(None, None));
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params("https://example.com/"),
+        &[],
+    )
+    .await;
+    assert!(
+        out.error.is_none(),
+        "a thin but real page must stay a successful read; got: {:?}",
+        out.error
+    );
+}
+
+/// A chrome hop that returns real content counts as exactly one fetch
+/// success. Paired with the rejection test above, this pins the ownership:
+/// the increment lives at chrome_fallback's successful return, not at the
+/// callers that cannot tell a rejection output from a success.
+///
+/// Counter assertions in this file rely on nextest's process-per-test
+/// isolation; `make test` and CI both run nextest.
+#[tokio::test]
+async fn chrome_hop_real_content_counts_success_once() {
+    let before = crate::metrics::FETCH_SUCCESS_TOTAL.load(Ordering::Relaxed);
+
+    let out = read_via_stubbed_chrome(CHROME_CONTENT_WOWA_BODY).await;
+
+    assert!(
+        out.error.is_none(),
+        "rendered real content must stay a successful read; got: {:?}",
+        out.error
+    );
+    assert_eq!(out.method, "chrome");
+    let after = crate::metrics::FETCH_SUCCESS_TOTAL.load(Ordering::Relaxed);
+    assert_eq!(
+        after.saturating_sub(before),
+        1,
+        "one successful chrome read must count exactly one success (before={before}, after={after})"
+    );
+}
+
+/// A server-rendered page that merely EMBEDS a `<noscript>` enable-JS note
+/// (common on React SSR pages) is not a shell: the marker without the
+/// empty-extraction verdict must not reject real content.
+#[tokio::test]
+async fn ssr_page_with_noscript_note_is_not_rejected() {
+    struct NoscriptHandler;
+    #[async_trait]
+    impl Handler for NoscriptHandler {
+        async fn handle(&self, req: Request) -> Result<HttpResponse> {
+            let article = "Real server-rendered sentence with substance. ".repeat(12);
+            Ok(HttpResponse {
+                status: 200,
+                url: req.url,
+                headers: HeaderMap::new(),
+                body: format!(
+                    "<html><head><title>SSR Page</title></head><body><noscript>You need to enable JavaScript to run this app.</noscript><article><p>{article}</p></article></body></html>"
+                ),
+                tls_unverified_reason: None,
+            })
+        }
+    }
+    let http = HttpClient::with_handler(Arc::new(NoscriptHandler), config_with(None, None));
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params("https://ssr.test/p"),
+        &[],
+    )
+    .await;
+    assert!(
+        out.error.is_none(),
+        "a real SSR page with a noscript note must stay a successful read; got: {:?}",
+        out.error
+    );
+}
+
+// ─── False-positive precision fixtures (issue #265 fix round) ───────────────
+//
+// Each fixture drives the real direct-hop path (`read_page_inner` → extraction
+// → quality verdict → hop_content_rejection). These are pages production must
+// ACCEPT; before the corroboration fix each one was rejected by a different
+// too-broad rule.
+
+/// A full article fronted by Cloudflare. Cloudflare injects the
+/// challenge-platform beacon into ordinary pages; the beacon string is not
+/// the page structure and must not reject the article by itself.
+const CF_BEACON_ARTICLE_HTML: &str = r#"<html><head><title>Infrastructure Notes</title><script src="/cdn-cgi/challenge-platform/h/g/orchestrate/beacon/v1"></script></head><body><article><h1>Infrastructure notes</h1><p>Cloudflare sat in front of the ordinary article, but the report itself was complete. The beacon script was only one tag in the head, not a challenge presented to the reader.</p><p>Several paragraphs of operational detail followed. The piece explained caching behaviour, measured latency at the edge, and closed with recommendations for operators who run their own origin servers.</p><p>The article remained readable end to end, with enough substantive text that no precision-first gate could mistake it for an interstitial.</p></article></body></html>"#;
+
+/// A short but readable page whose title happens to be the Cloudflare
+/// challenge phrase. There is no challenge form, widget, config or beacon:
+/// the title coincidence alone must not reject it.
+const JUST_A_MOMENT_REAL_PAGE_HTML: &str = r#"<html><head><title>Just a moment...</title></head><body><main><p>Your train leaves at 19:40 from platform two. Please board now.</p></main></body></html>"#;
+
+/// A short server-rendered confirmation page with the standard React
+/// noscript note. The visible confirmation is real body content outside the
+/// shell scaffolding, so the shell marker must not reject it.
+const SHORT_SSR_CONFIRMATION_HTML: &str = r#"<html><head><title>Reservation confirmed</title></head><body><noscript>You need to enable JavaScript to run this app.</noscript><main><h1>Your reservation is confirmed</h1><p>Reference ABC123.</p></main></body></html>"#;
+
+async fn read_html_fixture(html: &str, url: &str) -> ReadOutput {
+    let handler: Arc<dyn Handler> = Arc::new(FixedBodyHandler {
+        body: html.to_owned(),
+    });
+    let http = HttpClient::with_handler(handler, config_with(None, None));
+    read_page_inner(&http.with_authenticated(true), &params(url), &[]).await
+}
+
+/// RED while `hop_content_rejection` treats `/cdn-cgi/challenge-platform` as
+/// sufficient by itself: this full article is rejected as a challenge before
+/// extraction quality or page structure are considered.
+#[tokio::test]
+async fn cloudflare_beacon_inside_full_article_is_accepted() {
+    let out = read_html_fixture(CF_BEACON_ARTICLE_HTML, "https://article.test/p").await;
+    assert!(
+        out.error.is_none(),
+        "a full Cloudflare-fronted article must not be rejected on the beacon alone; got: {:?}",
+        out.error
+    );
+    assert!(
+        out.content.contains("operational detail"),
+        "the article body must survive extraction; got: {:?}",
+        out.content
+    );
+}
+
+/// RED while a quality `Challenge` verdict is a hard rejection: the quality
+/// rule fires on the short challenge-shaped title, but there is no independent
+/// challenge evidence in the page.
+#[tokio::test]
+async fn short_real_page_titled_just_a_moment_is_accepted() {
+    let out = read_html_fixture(JUST_A_MOMENT_REAL_PAGE_HTML, "https://travel.test/p").await;
+    assert!(
+        out.error.is_none(),
+        "a short real page titled 'Just a moment' must not be rejected without challenge evidence; got: {:?}",
+        out.error
+    );
+    assert!(
+        out.content.contains("platform two"),
+        "the short page body must survive extraction; got: {:?}",
+        out.content
+    );
+}
+
+/// RED while `Empty + enable-JS marker` is enough for a shell rejection: this
+/// confirmation is short, so the quality verdict is Empty, but its visible
+/// confirmation is substantive body content outside the noscript scaffolding.
+#[tokio::test]
+async fn short_ssr_confirmation_with_noscript_note_is_accepted() {
+    let out = read_html_fixture(SHORT_SSR_CONFIRMATION_HTML, "https://booking.test/p").await;
+    assert!(
+        out.error.is_none(),
+        "a short SSR confirmation with a noscript note must not be rejected as a shell; got: {:?}",
+        out.error
+    );
+    assert!(
+        out.content.contains("reservation is confirmed")
+            || out.content.contains("Reference ABC123"),
+        "the confirmation body must survive extraction; got: {:?}",
+        out.content
+    );
+}

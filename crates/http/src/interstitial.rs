@@ -22,6 +22,9 @@
 //! from live responses; Crawl4AI's response detector (Apache-2.0) was read
 //! to see which signal classes exist. No code was taken from it.
 
+use once_cell::sync::Lazy;
+use regex::Regex;
+
 use crate::HttpResponse;
 use crate::cloudflare::{ChallengeType, detect_cloudflare};
 
@@ -330,6 +333,77 @@ fn decode_numeric_ascii_entities(s: &str) -> String {
     out
 }
 
+static CF_CHALLENGE_TITLE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)<title\b[^>]*>\s*just a moment(?:\s*(?:\.\.\.|…))?\s*</title>")
+        .expect("static regex")
+});
+/// Cloudflare markup that is part of the challenge page's own DOM (or the
+/// form/action that runs it), never a script include or config blob by
+/// itself. The tag scan is delimiter-aware: these needles in prose or inside
+/// a `<script>` string do not count as structure.
+static CF_CHALLENGE_STRUCTURE_TAG: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"<(?:div|span|form|iframe|main|section|button|input)\b[^>]*(?:cf-chl-|challenge-error-text|cf-browser-verification|cf-im-under-attack|cdn-cgi/challenge-platform)"#,
+    )
+    .expect("static regex")
+});
+/// A Turnstile widget is weaker evidence than challenge-page chrome because
+/// ordinary forms embed it too. It corroborates the interstitial title but is
+/// never sufficient alone.
+static CF_CHALLENGE_WIDGET_TAG: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"<(?:div|span|form|iframe|main|section|button|input)\b[^>]*(?:cf-turnstile|turnstile-wrapper)"#)
+        .expect("static regex")
+});
+static SCRIPT_BLOCK: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").expect("static regex"));
+
+/// Whether `html` has the corroborated shape of a Cloudflare challenge page,
+/// without relying on response headers. This is the ONE body-only challenge
+/// predicate shared by the response classifier and the read-hop rejection
+/// gate.
+///
+/// The predicate is deliberately conjunctive:
+///
+/// - the page must be little more than the challenge stub (small markup and
+///   little visible text), so a full article that embeds Cloudflare's beacon
+///   is never caught;
+/// - challenge-page DOM structure (a cf-chl container, `challenge-error-text`,
+///   a challenge form/iframe) is sufficient on such a stub;
+/// - otherwise the interstitial title must be corroborated by an independent
+///   Cloudflare artifact (`_cf_chl_opt`, the challenge-platform beacon or a
+///   Turnstile widget). A marker string alone is never sufficient, and neither
+///   is the title alone.
+pub(crate) fn corroborated_challenge_html(html: &str) -> bool {
+    let little_real_content = html.len() <= STUB_MAX_BYTES
+        && crate::content_detect::visible_text_len(html) <= STUB_MAX_VISIBLE_CHARS;
+    if !little_real_content {
+        return false;
+    }
+
+    let mut end = SCAN_LIMIT.min(html.len());
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower = html[..end].to_ascii_lowercase();
+    let artifact = [
+        "_cf_chl_opt",
+        "cdn-cgi/challenge-platform",
+        "__cf$cv$params",
+        "cf-chl-",
+        "challenges.cloudflare.com",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    let without_scripts = SCRIPT_BLOCK.replace_all(&lower, " ");
+
+    if CF_CHALLENGE_STRUCTURE_TAG.is_match(&without_scripts) {
+        return true;
+    }
+
+    let titled = CF_CHALLENGE_TITLE.is_match(html);
+    titled && (artifact || CF_CHALLENGE_WIDGET_TAG.is_match(&without_scripts))
+}
+
 /// Classify a response as an interstitial. `None` means "ordinary response".
 pub fn classify(resp: &HttpResponse) -> Option<Interstitial> {
     // Cloudflare first, through its unchanged detector.
@@ -352,9 +426,12 @@ pub fn classify(resp: &HttpResponse) -> Option<Interstitial> {
 
 /// Cloudflare challenge pages the legacy detector does not report: a managed
 /// challenge served with HTTP 403 carries `cf-mitigated: challenge`, but the
-/// legacy rules need a body marker (and the interstitial title is accepted as well). The `challenge-platform` beacon alone is
-/// not used: Cloudflare injects it into ordinary pages too. Kept out of `detect_cloudflare` so its behaviour stays unchanged;
-/// the solver escalation for these responses is the existing 403 inference.
+/// legacy rules need a body marker. Body-only classification uses the shared
+/// corroborated predicate: challenge structure or the interstitial title plus
+/// an independent artifact on a stub, never the `challenge-platform` beacon
+/// alone (Cloudflare injects it into ordinary pages too). Kept out of
+/// `detect_cloudflare` so its behaviour stays unchanged; the solver escalation
+/// for these responses is the existing 403 inference.
 fn cloudflare_edge_challenge(resp: &HttpResponse) -> Option<Interstitial> {
     let server = resp
         .headers
@@ -369,19 +446,16 @@ fn cloudflare_edge_challenge(resp: &HttpResponse) -> Option<Interstitial> {
         .get("cf-mitigated")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("challenge"));
-    // The interstitial's own title; an ordinary page does not carry it.
-    let titled = resp.body.len() <= MAX_MARKER_BODY
-        && resp
-            .body
-            .to_ascii_lowercase()
-            .contains("<title>just a moment...</title>");
-    if !(mitigated || titled) {
+    // Without the header, the body must prove the challenge by structure or
+    // by the interstitial title plus an independent Cloudflare artifact.
+    let corroborated = corroborated_challenge_html(&resp.body);
+    if !(mitigated || corroborated) {
         return None;
     }
     let signal = if mitigated {
         "cf-mitigated"
     } else {
-        "challenge_title"
+        "corroborated_challenge"
     };
     let mut v = Interstitial::new(
         Vendor::Cloudflare,

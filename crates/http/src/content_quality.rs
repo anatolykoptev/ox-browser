@@ -53,6 +53,9 @@ const MAIN_FORM_CONTROLS: usize = 2;
 const CONTROL_WORDS: usize = 3;
 /// Below this many effective words a page is empty.
 const EMPTY_WORDS: usize = 15;
+/// Less than this many non-boilerplate body words is shell scaffolding or a
+/// loading note, not substantive content a reader could have meant to quote.
+const SUBSTANTIVE_BODY_WORDS: usize = 3;
 /// Markup this large with almost no text is an empty shell.
 const SHELL_HTML_BYTES: usize = 20_000;
 const SHELL_TEXT_RATIO: f64 = 0.005;
@@ -149,6 +152,15 @@ static HIDDEN_INPUT: Lazy<Regex> =
 static FORM: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?is)<form\b[^>]*>.*?(?:</form>|\z)").expect("static regex"));
 static TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<[^>]*>").expect("static regex"));
+/// Text that is part of shell scaffolding rather than page content. Applied
+/// to already-normalised visible body text; it is deliberately limited to
+/// stock boilerplate, never topic words.
+static SHELL_BOILERPLATE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:you need to )?enable javascript(?: and cookies)?(?: to run this app| to continue)?[.!]?|javascript is required(?: to run this app)?[.!]?|please wait[.…!]*|loading[.…!]*",
+    )
+    .expect("static regex")
+});
 
 // --- marker phrases ---------------------------------------------------------
 //
@@ -524,12 +536,31 @@ fn title_equals(title: &str, phrases: &[&str]) -> bool {
     !t.is_empty() && phrases.contains(&t)
 }
 
-/// Words of body text outside the title, header, nav, footer and aside.
-fn stub_body_words(html: &str) -> usize {
+/// Visible body text outside the title, header, nav, footer and aside.
+/// `<script>`, `<style>`, `<template>` and `<noscript>` do not count: they
+/// are scaffolding or fallback text, not content the browser rendered.
+fn body_text_outside_chrome(html: &str) -> String {
     let all = clip(html, SCAN_BYTES);
     let no_title = HTML_TITLE.replace_all(all, " ");
     let no_chrome = CHROME.replace_all(&no_title, " ");
-    effective_words(&visible_text(&no_chrome, FALLBACK_TEXT_CHARS))
+    visible_text(&no_chrome, FALLBACK_TEXT_CHARS)
+}
+
+/// Words of body text outside the title, header, nav, footer and aside.
+fn stub_body_words(html: &str) -> usize {
+    effective_words(&body_text_outside_chrome(html))
+}
+
+/// Whether a page carries substantive visible body content outside shell
+/// scaffolding. Stock enable-JavaScript/loading boilerplate is removed before
+/// counting; the confirmation/copy that remains only has to clear a small
+/// three-word floor. This is the precision conjunct for hard shell rejection:
+/// the `Empty` verdict says the page is thin, while this says whether what is
+/// visible is nevertheless real content (issue #265).
+pub(crate) fn has_substantive_body_content(html: &str) -> bool {
+    let body = body_text_outside_chrome(html);
+    let without_boilerplate = SHELL_BOILERPLATE.replace_all(&body, " ");
+    effective_words(&without_boilerplate) >= SUBSTANTIVE_BODY_WORDS
 }
 
 /// Any paragraph with real prose in it: the mark of an article, not a wall.

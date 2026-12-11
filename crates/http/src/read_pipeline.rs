@@ -181,7 +181,6 @@ async fn read_page_inner(
                 if let Some(output) =
                     chrome_fallback(url, &chrome_secret, params, format, start).await
                 {
-                    crate::metrics::record_fetch_success();
                     return output;
                 }
                 // Chrome fallback failed — fall through to HTTP as last resort
@@ -244,7 +243,6 @@ async fn read_page_inner(
                     if let Some(output) =
                         chrome_fallback(url, &chrome_secret, params, format, start).await
                     {
-                        crate::metrics::record_fetch_success();
                         return output;
                     }
                 }
@@ -276,12 +274,10 @@ async fn read_page_inner(
         tracing::info!(domain = %domain, "JS shell detected → marking Chrome, retrying via Chrome fallback");
         cache.set(&domain, RenderMode::Chrome);
         if let Some(output) = chrome_fallback(url, &chrome_secret, params, format, start).await {
-            crate::metrics::record_fetch_success();
             return output;
         }
     }
 
-    crate::metrics::record_fetch_success();
     let extracted = content::extract_content(&resp.body, &params.url, format);
     let interstitial = crate::interstitial::classify(&resp);
     let quality = quality_of(
@@ -294,6 +290,26 @@ async fn read_page_inner(
             interstitial: interstitial.as_ref(),
         },
     );
+    // Issue #265: the same shared verdict the chrome hop is judged by. A
+    // challenge or shell page is a failure with a typed reason, never a
+    // successful read — even when no chrome fallback is configured to
+    // escalate to.
+    if let Some(rejection) = hop_content_rejection(&resp.body, &quality) {
+        tracing::warn!(
+            url = %params.url,
+            reason = rejection.as_str(),
+            "direct hop rejected: fetched page is a {}, not content",
+            rejection.as_str()
+        );
+        crate::metrics::record_hop_rejected(rejection);
+        return build_error_output(
+            params,
+            "direct",
+            elapsed(start),
+            &hop_rejection_error("direct", rejection),
+        );
+    }
+    crate::metrics::record_fetch_success();
     let mut output = build_output(extracted, params, "direct", elapsed(start));
     output.quality = Some(quality);
     output.tls = resp.tls_unverified();
@@ -491,6 +507,79 @@ fn quality_of(
     })
 }
 
+/// Why a hop's page was rejected — the typed reason shared by the response
+/// error text, the `tracing` line and the
+/// `oxbrowser_read_hop_rejected_total{reason}` metric label (issue #265).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HopRejection {
+    /// A Cloudflare-style challenge page, proven by the shared corroborated
+    /// predicate in `interstitial` (never by a marker string alone).
+    Challenge,
+    /// A loading/JS shell: the markup never became content.
+    Shell,
+}
+
+impl HopRejection {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Challenge => "challenge",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+/// The ONE verdict every content hop's HTML/extraction is judged by
+/// (issue #265): is this a challenge page or a loading/JS shell rather than
+/// content? Called from every hop that yields content — the direct path and
+/// `chrome_fallback` — so no hop can return a challenge or a shell as a
+/// successful read. Do not copy this check per hop; extend it here.
+///
+/// Precision-first, mirroring the quality gate's own stance: a miss is
+/// acceptable, a rejected real page is not.
+///
+/// - Challenge: the shared corroborated body predicate in
+///   [`crate::interstitial`]. A chrome-rendered hop has no response headers
+///   for `detect_cloudflare` to key on, so the body must prove the challenge
+///   by structure, or by the interstitial title plus an independent
+///   Cloudflare artifact, on a stub with little real content. A raw marker
+///   string (`_cf_chl_opt`, `cf-chl-`, `/cdn-cgi/challenge-platform`) is never
+///   sufficient alone; neither is the quality gate's title-only `Challenge`
+///   verdict.
+/// - Shell: a structural JS-shell marker (empty mount point, enable-JS
+///   message) AND an `Empty` quality verdict AND no substantive visible body
+///   content outside shell scaffolding. Thinness or a low text-to-markup
+///   ratio alone is never a rejection: a thin but real page (example.com) is
+///   a successful read, and so is a short server-rendered confirmation that
+///   happens to carry a standard `<noscript>` note.
+pub(crate) fn hop_content_rejection(
+    html: &str,
+    quality: &crate::content_quality::ContentQuality,
+) -> Option<HopRejection> {
+    use crate::content_quality::Verdict;
+
+    if crate::interstitial::corroborated_challenge_html(html) {
+        return Some(HopRejection::Challenge);
+    }
+    if quality.verdict == Verdict::Empty
+        && (quality.reason == "low_text_to_markup_ratio"
+            || crate::content_detect::has_js_shell_markers(html))
+        && !crate::content_quality::has_substantive_body_content(html)
+    {
+        return Some(HopRejection::Shell);
+    }
+    None
+}
+
+/// Render the error text for a rejected hop. One shape for both hops so a
+/// caller can match the typed `hop_rejected:<reason>` token.
+fn hop_rejection_error(method: &str, rejection: HopRejection) -> String {
+    format!(
+        "read rejected: {method} hop returned a {} page, not content (hop_rejected:{})",
+        rejection.as_str(),
+        rejection.as_str()
+    )
+}
+
 /// Call go-wowa chrome/interact to fetch a JS-rendered page.
 async fn chrome_fallback(
     chrome_url: &str,
@@ -568,6 +657,29 @@ async fn chrome_fallback(
             interstitial: None,
         },
     );
+    // Issue #265: the chrome hop can render a Cloudflare challenge page or a
+    // loading shell — go-wowa executes the page's JS but cannot pass a
+    // managed challenge. That is a failure with a typed reason, never a
+    // successful read. The check is the shared one (`hop_content_rejection`)
+    // the direct path also uses.
+    if let Some(rejection) = hop_content_rejection(html, &quality) {
+        tracing::warn!(
+            url = %params.url,
+            reason = rejection.as_str(),
+            "chrome hop rejected: rendered page is a {}, not content",
+            rejection.as_str()
+        );
+        crate::metrics::record_hop_rejected(rejection);
+        return Some(build_error_output(
+            params,
+            "chrome",
+            elapsed(start),
+            &hop_rejection_error("chrome", rejection),
+        ));
+    }
+    // The ONE place a chrome read counts as a fetch success: callers cannot
+    // tell a rejection output (an error `Some`) from a real read.
+    crate::metrics::record_fetch_success();
     let mut output = build_output(extracted, params, "chrome", elapsed(start));
     output.quality = Some(quality);
     Some(output)
