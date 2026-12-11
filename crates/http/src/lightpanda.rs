@@ -45,6 +45,11 @@ pub(crate) enum LightpandaError {
     HttpStatus(u16),
     #[error("Lightpanda reported a bot challenge: {0}")]
     BotChallenge(String),
+    /// The main frame landed (after redirects or a script navigation) on a URL
+    /// that fails the SSRF validation. A valid render that must be rejected;
+    /// its content is never read.
+    #[error("Lightpanda main frame landed on a blocked URL: {0}")]
+    LandingBlocked(String),
     #[error("Lightpanda returned no document HTML")]
     NoHtml,
     #[error(transparent)]
@@ -64,6 +69,7 @@ impl LightpandaError {
             Self::Timeout => "timeout",
             Self::HttpStatus(_) => "http_status",
             Self::BotChallenge(_) => "bot_challenge",
+            Self::LandingBlocked(_) => "landing_blocked",
             Self::NoHtml => "no_html",
             Self::BodyCap(_) => "body_cap",
         }
@@ -369,6 +375,21 @@ async fn run_page_sequence(
     if !(200..300).contains(&http_status) {
         return Err(LightpandaError::HttpStatus(http_status));
     }
+
+    // `validate_url` only ever saw the pre-navigation URL; Lightpanda follows
+    // redirects and resolves DNS itself. Read where the main frame actually
+    // landed and apply the same validation before any content is read, so a
+    // redirect to a private address cannot become the read result.
+    let frame_tree = cdp.command("Page.getFrameTree", json!({}), session).await?;
+    let landing = frame_tree
+        .pointer("/frameTree/frame/url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| LightpandaError::Cdp {
+            method: "Page.getFrameTree",
+            message: "response missing main frame url".into(),
+        })?;
+    crate::middleware_ssrf::validate_url(landing)
+        .map_err(|e| LightpandaError::LandingBlocked(e.to_string()))?;
 
     let evaluated = cdp
         .command(

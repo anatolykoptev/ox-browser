@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReadSection {
     /// Lightpanda CDP endpoint (`ws://host:9222`; an `http(s)` service base URL
     /// is accepted and normalised to WebSocket). Empty/unset disables the hop.
@@ -17,7 +17,8 @@ impl Default for ReadSection {
     fn default() -> Self {
         Self {
             lightpanda_url: None,
-            lightpanda_timeout_secs: 10,
+            // One source for the default: the library config.
+            lightpanda_timeout_secs: ox_http::HttpConfig::default().lightpanda_timeout.as_secs(),
         }
     }
 }

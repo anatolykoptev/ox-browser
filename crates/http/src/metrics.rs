@@ -20,6 +20,7 @@ use crate::cloudflare::detect_cloudflare;
 use crate::deadline::CallOutcome;
 use crate::error::HttpError;
 use crate::proxy_fallback::PROXY_DIAL_FALLBACK_TOTAL;
+use crate::read_pipeline::HopRejection;
 use crate::response::HttpResponse;
 
 /// Total read-path attempts entering `read_page_inner` (`/read`, MCP `read`,
@@ -603,19 +604,22 @@ pub static HOP_REJECTED_CHALLENGE: AtomicU64 = AtomicU64::new(0);
 /// a loading/JS shell (the markup never became content).
 pub static HOP_REJECTED_SHELL: AtomicU64 = AtomicU64::new(0);
 
-/// The `oxbrowser_read_hop_rejected_total` label rows. The label values are
-/// the fixed `HopRejection::as_str` tokens; anything else is ignored.
+/// The `oxbrowser_read_hop_rejected_total` label rows. Labels are the
+/// `HopRejection::as_str` tokens themselves (one source): a renamed token
+/// renames the exported label instead of silently dropping increments.
 static HOP_REJECTED_ROWS: &[(&str, &AtomicU64)] = &[
-    ("challenge", &HOP_REJECTED_CHALLENGE),
-    ("shell", &HOP_REJECTED_SHELL),
+    (HopRejection::Challenge.as_str(), &HOP_REJECTED_CHALLENGE),
+    (HopRejection::Shell.as_str(), &HOP_REJECTED_SHELL),
 ];
 
-/// Count one read-hop rejection. `reason` is a fixed `HopRejection` token
-/// (`challenge` / `shell`); unknown tokens are ignored.
-pub fn record_hop_rejected(reason: &str) {
-    if let Some((_, c)) = HOP_REJECTED_ROWS.iter().find(|(r, _)| *r == reason) {
-        c.fetch_add(1, Ordering::Relaxed);
-    }
+/// Count one read-hop rejection. The counter is chosen by the typed
+/// rejection, never by a string, so no caller can pass an unknown token.
+pub(crate) fn record_hop_rejected(reason: HopRejection) {
+    let counter = match reason {
+        HopRejection::Challenge => &HOP_REJECTED_CHALLENGE,
+        HopRejection::Shell => &HOP_REJECTED_SHELL,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Lightpanda escalation attempts that contacted the CDP endpoint. Validation
@@ -645,7 +649,13 @@ pub static LIGHTPANDA_REJECTED_SHELL: AtomicU64 = AtomicU64::new(0);
 /// empty renders before they can become successful reads.
 pub static LIGHTPANDA_REJECTED_TOO_SHORT: AtomicU64 = AtomicU64::new(0);
 
+/// Lightpanda renders rejected because the main frame landed on a URL that
+/// fails SSRF validation (a redirect or script navigation to a private or
+/// reserved address). The page content is never read.
+pub static LIGHTPANDA_REJECTED_LANDING_BLOCKED: AtomicU64 = AtomicU64::new(0);
+
 static LIGHTPANDA_REJECTED_ROWS: &[(&str, &AtomicU64)] = &[
+    ("landing_blocked", &LIGHTPANDA_REJECTED_LANDING_BLOCKED),
     ("http_status", &LIGHTPANDA_REJECTED_HTTP_STATUS),
     ("challenge", &LIGHTPANDA_REJECTED_CHALLENGE),
     ("shell", &LIGHTPANDA_REJECTED_SHELL),
@@ -851,7 +861,7 @@ pub fn render() -> String {
         },
         LabelledCounter {
             name: "oxbrowser_lightpanda_rejected_total",
-            help: "Lightpanda renders rejected by the escalation acceptance gate, labelled by reason: http_status (main frame not 2xx), challenge, shell, too_short. Rejected renders fall through to the next hop rather than becoming the read result.",
+            help: "Lightpanda renders rejected by the escalation acceptance gate, labelled by reason: http_status (main frame not 2xx), challenge, shell, too_short, landing_blocked (redirected to a URL failing SSRF validation). Rejected renders fall through to the next hop rather than becoming the read result.",
             label: "reason",
             rows: LIGHTPANDA_REJECTED_ROWS,
         },

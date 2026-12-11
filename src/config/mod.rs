@@ -371,6 +371,17 @@ lightpanda_timeout_secs = 7
         assert_eq!(cfg.read.lightpanda_timeout_secs, 7);
     }
 
+    /// A typo in `[read]` must fail loudly, not silently run on the default
+    /// (same stance as `[ratelimit]` rules).
+    #[test]
+    fn unknown_read_key_is_rejected() {
+        let r: Result<ServerConfig, _> = toml::from_str("[read]\nlightpanda_timeouts_secs = 3\n");
+        assert!(
+            r.is_err(),
+            "a typo'd [read] key must not be silently ignored"
+        );
+    }
+
     #[test]
     fn parse_partial_toml_uses_defaults() {
         let toml = r#"
