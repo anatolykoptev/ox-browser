@@ -354,8 +354,120 @@ static CF_CHALLENGE_WIDGET_TAG: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"<(?:div|span|form|iframe|main|section|button|input)\b[^>]*(?:cf-turnstile|turnstile-wrapper)"#)
         .expect("static regex")
 });
-static SCRIPT_BLOCK: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").expect("static regex"));
+/// Find the next `<script`/`<style` opening at or after `from` whose `<`
+/// lies before `limit`. Returns the byte index of `<` and the lowercase tag
+/// name. The name must be followed by a non-word byte, as in `<script\b`.
+fn find_script_style_opening(
+    html: &str,
+    from: usize,
+    limit: usize,
+) -> Option<(usize, &'static str)> {
+    let bytes = html.as_bytes();
+    let mut pos = from;
+    while pos < limit {
+        let idx = pos + html[pos..limit].find('<')?;
+        for name in ["script", "style"] {
+            let name_end = idx + 1 + name.len();
+            if name_end < bytes.len()
+                && bytes[idx + 1..name_end].eq_ignore_ascii_case(name.as_bytes())
+            {
+                let next = bytes[name_end];
+                if !(next.is_ascii_alphanumeric() || next == b'_') {
+                    return Some((idx, name));
+                }
+            }
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+/// Find `</name\s*>` at or after `from`, returning its start and the index
+/// just past its `>`.
+fn find_closing_tag(html: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+    let bytes = html.as_bytes();
+    let mut pos = from;
+    while pos < bytes.len() {
+        let idx = pos + html[pos..].find('<')?;
+        if idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            let name_end = idx + 2 + name.len();
+            if name_end <= bytes.len()
+                && bytes[idx + 2..name_end].eq_ignore_ascii_case(name.as_bytes())
+            {
+                let mut after = name_end;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after < bytes.len() && bytes[after] == b'>' {
+                    return Some((idx, after + 1));
+                }
+            }
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+/// Strip `<script>`/`<style>` bodies in one pass, keeping the opening and
+/// closing tags (so a script's `src` still counts as evidence). Returns
+/// `None` as soon as the retained markup would exceed [`STUB_MAX_BYTES`]:
+/// that already means "not a stub", and stopping there avoids copying a
+/// whole multi-megabyte ordinary page just to reject it.
+fn stripped_markup(html: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut pos = 0;
+    while pos < html.len() {
+        let allowance = STUB_MAX_BYTES - out.len();
+        // Only an opening whose `<` is within the allowance can still
+        // matter; past it the retained text alone busts the stub budget.
+        let mut window_end = (pos + allowance + 1).min(html.len());
+        while window_end > pos && !html.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
+        let Some((open_idx, name)) = find_script_style_opening(html, pos, window_end) else {
+            if html.len() - pos > allowance {
+                return None;
+            }
+            out.push_str(&html[pos..]);
+            break;
+        };
+        out.push_str(&html[pos..open_idx]);
+        let Some(gt) = html[open_idx..].find('>') else {
+            // Unterminated opening tag: nothing to strip, keep the rest.
+            if out.len() + (html.len() - open_idx) > STUB_MAX_BYTES {
+                return None;
+            }
+            out.push_str(&html[open_idx..]);
+            break;
+        };
+        let open_end = open_idx + gt + 1;
+        if out.len() + (open_end - open_idx) > STUB_MAX_BYTES {
+            return None;
+        }
+        out.push_str(&html[open_idx..open_end]);
+        let Some((close_idx, close_end)) = find_closing_tag(html, open_end, name) else {
+            // No closing tag: the rest is retained (and counted) as-is.
+            if out.len() + (html.len() - open_end) > STUB_MAX_BYTES {
+                return None;
+            }
+            out.push_str(&html[open_end..]);
+            break;
+        };
+        if out.len() + (close_end - close_idx) > STUB_MAX_BYTES {
+            return None;
+        }
+        out.push_str(&html[close_idx..close_end]);
+        pos = close_end;
+    }
+    Some(out)
+}
+
+/// Cloudflare challenge-config markers. They are assigned inside an inline
+/// `<script>` body (`window._cf_chl_opt = {...}`), so they are also scanned
+/// for in the bounded raw prefix: removing script bodies to measure the stub
+/// must not erase the config evidence a small challenge page has always been
+/// judged by.
+const CF_INLINE_CONFIG_MARKERS: &[&str] = &["_cf_chl_opt", "__cf$cv$params"];
 
 /// Whether `html` has the corroborated shape of a Cloudflare challenge page,
 /// without relying on response headers. This is the ONE body-only challenge
@@ -366,42 +478,68 @@ static SCRIPT_BLOCK: Lazy<Regex> =
 ///
 /// - the page must be little more than the challenge stub (small markup and
 ///   little visible text), so a full article that embeds Cloudflare's beacon
-///   is never caught;
+///   is never caught. Inline `<script>`/`<style>` bodies do not count toward
+///   the markup size or the visible-text count — both are measured on the
+///   body-stripped markup, so a literal `<script>` inside a bundle cannot
+///   hide the prose after it from the visible-text counter — and are not
+///   scanned for artifacts: a stub whose bytes are mostly one inline
+///   bundle (#269) is judged by the remaining markup
+///   skeleton — opening tags kept, so external `src` URLs still count as
+///   evidence — not by its raw length, and evidence placed after a huge
+///   inline bundle falls inside the scan window instead of past it;
 /// - challenge-page DOM structure (a cf-chl container, `challenge-error-text`,
 ///   a challenge form/iframe) is sufficient on such a stub;
 /// - otherwise the interstitial title must be corroborated by an independent
 ///   Cloudflare artifact (`_cf_chl_opt`, the challenge-platform beacon or a
 ///   Turnstile widget). A marker string alone is never sufficient, and neither
-///   is the title alone.
+///   is the title alone. The exception to the body-stripped scan is the
+///   challenge config itself (`_cf_chl_opt`, `__cf$cv$params`), which lives
+///   inside an inline body by design and is still scanned for in the bounded
+///   raw prefix (see [`CF_INLINE_CONFIG_MARKERS`]).
 pub(crate) fn corroborated_challenge_html(html: &str) -> bool {
-    let little_real_content = html.len() <= STUB_MAX_BYTES
-        && crate::content_detect::visible_text_len(html) <= STUB_MAX_VISIBLE_CHARS;
-    if !little_real_content {
+    // One bounded strip pass: `None` means the retained markup alone busts
+    // the stub budget, so the page is not a stub and no copy is made of it.
+    let Some(markup) = stripped_markup(html) else {
+        return false;
+    };
+    // Measure visible text on the stripped markup, not the raw html: a
+    // literal `<script>` inside an inline bundle would otherwise leave the
+    // raw script-depth counter unbalanced and hide real prose after it.
+    if crate::content_detect::visible_text_len(&markup) > STUB_MAX_VISIBLE_CHARS {
         return false;
     }
 
-    let mut end = SCAN_LIMIT.min(html.len());
-    while !html.is_char_boundary(end) {
+    let mut end = SCAN_LIMIT.min(markup.len());
+    while !markup.is_char_boundary(end) {
         end -= 1;
     }
-    let lower = html[..end].to_ascii_lowercase();
-    let artifact = [
-        "_cf_chl_opt",
-        "cdn-cgi/challenge-platform",
-        "__cf$cv$params",
-        "cf-chl-",
-        "challenges.cloudflare.com",
-    ]
-    .iter()
-    .any(|m| lower.contains(m));
-    let without_scripts = SCRIPT_BLOCK.replace_all(&lower, " ");
+    let lower = markup[..end].to_ascii_lowercase();
+    let mut artifact = CF_INLINE_CONFIG_MARKERS
+        .iter()
+        .copied()
+        .chain([
+            "cdn-cgi/challenge-platform",
+            "cf-chl-",
+            "challenges.cloudflare.com",
+        ])
+        .any(|m| lower.contains(m));
+    if !artifact {
+        let mut raw_end = SCAN_LIMIT.min(html.len());
+        while !html.is_char_boundary(raw_end) {
+            raw_end -= 1;
+        }
+        let raw_lower = html[..raw_end].to_ascii_lowercase();
+        artifact = CF_INLINE_CONFIG_MARKERS
+            .iter()
+            .any(|m| raw_lower.contains(m));
+    }
 
-    if CF_CHALLENGE_STRUCTURE_TAG.is_match(&without_scripts) {
+    if CF_CHALLENGE_STRUCTURE_TAG.is_match(&lower) {
         return true;
     }
 
-    let titled = CF_CHALLENGE_TITLE.is_match(html);
-    titled && (artifact || CF_CHALLENGE_WIDGET_TAG.is_match(&without_scripts))
+    let titled = CF_CHALLENGE_TITLE.is_match(&markup);
+    titled && (artifact || CF_CHALLENGE_WIDGET_TAG.is_match(&lower))
 }
 
 /// Classify a response as an interstitial. `None` means "ordinary response".
@@ -1121,6 +1259,99 @@ mod tests {
     fn status_405_is_not_a_blocking_status() {
         let h = [("x-amzn-waf-action", "challenge")];
         assert!(classify(&resp(405, "x", &h)).is_none());
+    }
+
+    // ─── Inline-script-inflated challenge stubs (issue #269) ────────────────
+    //
+    // A captured production challenge page was ~687 KB of HTML, almost all of
+    // it ONE inline `<script>` bundle in `<head>`, with the challenge-platform
+    // and Turnstile includes after that bundle and an empty body. Judged by
+    // raw length and a raw scan window it was never a stub and its artifacts
+    // sat past the window, so `/read` returned "Just a moment..." as content.
+
+    /// One inline script body far larger than both the stub byte budget and
+    /// the scan window. The filler carries no marker strings.
+    fn huge_inline_script() -> String {
+        format!("<script>{}</script>", "x".repeat(600 * 1024 + 1024))
+    }
+
+    const CHALLENGE_INCLUDES: &str = r#"<script src="https://www.example.test/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=abc123"></script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"></script>"#;
+
+    #[test]
+    fn challenge_stub_inflated_by_inline_script_is_corroborated() {
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title>{inline}{includes}</head><body></body></html>"#,
+            inline = huge_inline_script(),
+            includes = CHALLENGE_INCLUDES,
+        );
+        assert!(
+            html.len() > 600 * 1024,
+            "fixture must dwarf the stub budget"
+        );
+        assert!(
+            corroborated_challenge_html(&html),
+            "a stub inflated by one inline bundle, with the challenge includes after it, is a challenge"
+        );
+    }
+
+    #[test]
+    fn long_article_with_challenge_includes_and_inline_script_is_not_a_challenge() {
+        // Over 16 KiB of visible text: the little-real-content gate rejects
+        // the challenge verdict no matter which artifacts the page embeds.
+        let article = "<p>The committee reviewed the annual report and discussed the budget in detail before recommending changes to operators.</p>\n"
+            .repeat(300);
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title>{inline}{includes}</head><body><article>{article}</article></body></html>"#,
+            inline = huge_inline_script(),
+            includes = CHALLENGE_INCLUDES,
+        );
+        assert!(
+            crate::content_detect::visible_text_len(&html) > 16 * 1024,
+            "fixture must carry over 16 KiB of visible text"
+        );
+        assert!(
+            !corroborated_challenge_html(&html),
+            "a full article that embeds the challenge includes is not a challenge"
+        );
+    }
+
+    #[test]
+    fn title_and_large_inline_script_without_artifact_is_not_a_challenge() {
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title>{inline}</head><body></body></html>"#,
+            inline = huge_inline_script(),
+        );
+        assert!(
+            !corroborated_challenge_html(&html),
+            "the title alone never corroborates a challenge"
+        );
+    }
+
+    #[test]
+    fn literal_script_tag_inside_inline_bundle_does_not_hide_prose() {
+        // The literal "<script>" inside the bundle unbalances the raw
+        // visible-text counter (its depth never returns to zero), so the
+        // prose after the bundle is invisible on the raw html. Measuring
+        // the stripped markup counts it, and the page is not a stub.
+        let prose = "The committee reviewed the annual report and discussed the budget in detail \
+             before recommending changes to the operators. "
+            .repeat(8);
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title><script>var marker = "<script>";</script></head><body><article><p>{prose}</p><div class="cf-turnstile"></div></article></body></html>"#
+        );
+        assert!(
+            crate::content_detect::visible_text_len(&html) <= STUB_MAX_VISIBLE_CHARS,
+            "fixture: the raw counter must hide the prose (depth unbalanced by the literal)"
+        );
+        let markup = stripped_markup(&html).expect("stripped markup fits the stub budget");
+        assert!(
+            crate::content_detect::visible_text_len(&markup) > STUB_MAX_VISIBLE_CHARS,
+            "fixture: stripped markup must expose the >400 visible chars"
+        );
+        assert!(
+            !corroborated_challenge_html(&html),
+            "a real page with prose, the interstitial title and a Turnstile widget is not a challenge"
+        );
     }
 
     #[test]
