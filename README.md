@@ -110,6 +110,14 @@ a headless Chrome service, so keep both values out of logs and images.
 - Default call timeout for `.onion` is 60 s (circuit build) unless the caller sets `timeout`.
 - Metrics: `oxbrowser_tor_requests_total`, `oxbrowser_onion_refused_total`.
 
+### Lightpanda escalation hop (optional)
+
+`/read` can escalate JS-rendered or challenge pages to a [Lightpanda](https://github.com/lightpanda-io/browser) sidecar before the more expensive Chrome hop: a rendered page that passes the hop acceptance gate (HTTP 2xx main frame, length floor, not a challenge/shell) becomes the read with `method = "lightpanda"`; anything else falls through to the existing Chrome fallback. It is disabled by default (`[read] lightpanda_url` empty/unset in `config.toml`); point it at a separate `lightpanda serve` CDP endpoint (`ws://lightpanda:9222`, or an `http(s)` service base URL).
+
+- **The sidecar MUST run with isolated egress** — its own network, with private/reserved ranges rejected at that network (firewall or egress proxy). Lightpanda follows redirects and fetches subresources itself, outside ox-browser's SSRF middleware; ox-browser's landing-URL check only sees the main frame, and only after those fetches happened. That check stays as defence in depth, not the egress boundary.
+- `.onion` targets are never sent to Lightpanda (or to Chrome), and the target is re-validated before it is handed over.
+- Metrics: `oxbrowser_lightpanda_attempts_total`, `oxbrowser_lightpanda_accepted_total`, `oxbrowser_lightpanda_errors_total`, `oxbrowser_lightpanda_skipped_total` (derived budget exhausted before any contact), `oxbrowser_lightpanda_rejected_total{reason}`, `oxbrowser_lightpanda_latency_seconds`.
+
 ### Pages with a bad certificate
 
 A public page is not refused over its certificate. `/fetch`, `/read`, `/crawl` and their MCP tools (`fetch`, `read`, `crawl`) retry **once** with certificate verification off when the verified attempt fails verification (unknown or removed root, expired, hostname mismatch, self-signed). The result carries `tls_verified: false` and `tls_unverified_reason` (`self_signed`, `unknown_issuer`, `expired`, `not_yet_valid`, `hostname_mismatch`, `other`); a verified result has neither field. Each fallback logs one `WARN` with the host and reason and bumps `oxbrowser_tls_unverified_fallback_total{reason}`.

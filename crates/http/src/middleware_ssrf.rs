@@ -113,6 +113,57 @@ pub fn validate_url_with(
     tor_configured: bool,
     lookup: &(dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync),
 ) -> Result<()> {
+    let Some(target) = pre_resolve_check(url_str, tor_configured)? else {
+        return Ok(());
+    };
+
+    // Resolve hostname to IP addresses.
+    if let Ok(addrs) = lookup(&target.host, target.port) {
+        check_resolved(&target.host, addrs)?;
+    }
+    // If DNS fails, let the request proceed — the HTTP client will produce
+    // a more descriptive connection error.
+
+    Ok(())
+}
+
+/// [`validate_url`] without blocking the Tokio worker on a synchronous DNS
+/// lookup: resolution goes through `tokio::net::lookup_host` (Tokio's
+/// blocking-pool resolver, the same async path `ssrf_connect` uses), and
+/// every resolved address is judged by the one shared [`is_private_ip`]
+/// policy — there is no second blocklist. Async callers (the Lightpanda
+/// hop) bound the whole check with their remaining hop budget via
+/// `tokio::time::timeout`.
+pub async fn validate_url_async(url_str: &str) -> Result<()> {
+    validate_url_with_async(url_str, false).await
+}
+
+/// [`validate_url_with`] with the Tor admission flag explicit and the DNS
+/// lookup off the worker. DNS failure admits the URL, exactly like the
+/// synchronous tier (the dialler produces the descriptive error).
+pub async fn validate_url_with_async(url_str: &str, tor_configured: bool) -> Result<()> {
+    let Some(target) = pre_resolve_check(url_str, tor_configured)? else {
+        return Ok(());
+    };
+    if let Ok(addrs) = tokio::net::lookup_host((target.host.as_str(), target.port)).await {
+        check_resolved(&target.host, addrs)?;
+    }
+    Ok(())
+}
+
+/// A hostname that survived every pre-resolution check and still needs a
+/// DNS lookup before it can be admitted.
+struct PreResolveTarget {
+    host: String,
+    port: u16,
+}
+
+/// The resolution-free half of [`validate_url_with`], shared by the
+/// synchronous and async tiers so the scheme/onion/allowlist/literal-IP/
+/// alt-encoding policy exists exactly once. `Ok(None)` = admitted without
+/// a lookup (allowlisted, public IP literal, or an admitted `.onion`);
+/// `Ok(Some(_))` = a lookup is still required.
+fn pre_resolve_check(url_str: &str, tor_configured: bool) -> Result<Option<PreResolveTarget>> {
     let url = Url::parse(url_str).map_err(|e| HttpError::InvalidUrl(e.to_string()))?;
 
     let scheme = url.scheme();
@@ -129,23 +180,33 @@ pub fn validate_url_with(
     let port = url.port_or_known_default().unwrap_or(80);
 
     if crate::tor::is_onion_host(host) {
-        return crate::tor::check_onion_target(tor_configured);
+        crate::tor::check_onion_target(tor_configured)?;
+        return Ok(None);
     }
 
     // Narrow escape hatch for sidecars / integration tests. Read fresh on
     // every call so tests can flip it per-test.
     if is_allowlisted(host, port) {
-        return Ok(());
+        return Ok(None);
     }
 
+    // `host_str` keeps the brackets on an IPv6 literal (`[::1]`); the bare
+    // form is what `IpAddr` parses and what `lookup_host` accepts (the
+    // synchronous `to_socket_addrs` tolerated the bracketed spelling, the
+    // async resolver does not — normalising here keeps both tiers equal).
+    let host_bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+
     // Try parsing as IP directly first.
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = host_bare.parse::<IpAddr>() {
         if is_private_ip(&ip) {
             return Err(HttpError::InvalidUrl(format!(
-                "SSRF blocked: {host} is a private/reserved address"
+                "SSRF blocked: {host_bare} is a private/reserved address"
             )));
         }
-        return Ok(());
+        return Ok(None);
     }
 
     // Fail closed on a host that LOOKS like a non-standard numeral encoding
@@ -155,26 +216,29 @@ pub fn validate_url_with(
     // literal IPs; refusing outright here — rather than falling through to
     // a same-string DNS lookup — mirrors `go-kit/httputil.CheckURL` and
     // closes the exact bypass class that check exists to close.
-    if looks_like_alt_encoded_ip(host) {
+    if looks_like_alt_encoded_ip(host_bare) {
         return Err(HttpError::InvalidUrl(format!(
-            "SSRF blocked: host {host:?} looks like a non-standard IP encoding"
+            "SSRF blocked: host {host_bare:?} looks like a non-standard IP encoding"
         )));
     }
 
-    // Resolve hostname to IP addresses.
-    if let Ok(addrs) = lookup(host, port) {
-        for socket_addr in addrs {
-            if is_private_ip(&socket_addr.ip()) {
-                return Err(HttpError::InvalidUrl(format!(
-                    "SSRF blocked: {host} resolves to private address {}",
-                    socket_addr.ip()
-                )));
-            }
+    Ok(Some(PreResolveTarget {
+        host: host_bare.to_owned(),
+        port,
+    }))
+}
+
+/// Refuse `host` if any resolved address [`is_private_ip`] blocks. The one
+/// post-resolution check both tiers run.
+fn check_resolved(host: &str, addrs: impl IntoIterator<Item = SocketAddr>) -> Result<()> {
+    for socket_addr in addrs {
+        if is_private_ip(&socket_addr.ip()) {
+            return Err(HttpError::InvalidUrl(format!(
+                "SSRF blocked: {host} resolves to private address {}",
+                socket_addr.ip()
+            )));
         }
     }
-    // If DNS fails, let the request proceed — the HTTP client will produce
-    // a more descriptive connection error.
-
     Ok(())
 }
 
@@ -812,6 +876,25 @@ pub(crate) mod tests {
     fn validate_allows_public() {
         assert!(validate_url("https://example.com").is_ok());
         assert!(validate_url("https://8.8.8.8").is_ok());
+    }
+
+    /// The async tier (Lightpanda landing check) applies the same shared
+    /// policy off the worker: IP literals need no lookup, a name resolving
+    /// to loopback is refused.
+    ///
+    /// RED evidence: reverting `validate_url_async` to admit every
+    /// hostname (skipping `check_resolved`) lets `localhost` through.
+    #[tokio::test]
+    async fn validate_url_async_blocks_private_and_allows_public_literals() {
+        assert!(
+            validate_url_async("http://127.0.0.1:8080/health")
+                .await
+                .is_err()
+        );
+        assert!(validate_url_async("http://[::1]/test").await.is_err());
+        assert!(validate_url_async("https://8.8.8.8").await.is_ok());
+        assert!(validate_url_async("http://localhost:8080/").await.is_err());
+        assert!(validate_url_async("ftp://example.com").await.is_err());
     }
 
     #[test]

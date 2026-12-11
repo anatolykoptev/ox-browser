@@ -20,7 +20,7 @@ use crate::cloudflare::detect_cloudflare;
 use crate::deadline::CallOutcome;
 use crate::error::HttpError;
 use crate::proxy_fallback::PROXY_DIAL_FALLBACK_TOTAL;
-use crate::read_pipeline::HopRejection;
+use crate::read_pipeline::{HopRejection, LightpandaRejection};
 use crate::response::HttpResponse;
 
 /// Total read-path attempts entering `read_page_inner` (`/read`, MCP `read`,
@@ -654,12 +654,40 @@ pub static LIGHTPANDA_REJECTED_TOO_SHORT: AtomicU64 = AtomicU64::new(0);
 /// reserved address). The page content is never read.
 pub static LIGHTPANDA_REJECTED_LANDING_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
+/// Lightpanda hops skipped before any CDP contact because the budget
+/// derived from the remaining request time was already exhausted (the
+/// caller deadline left only the Chrome reserve, or nothing). Distinct
+/// from validation skips (empty endpoint/onion/SSRF), which are not
+/// counted here, and from attempts, which contacted the endpoint.
+pub static LIGHTPANDA_SKIPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The `oxbrowser_lightpanda_rejected_total` label rows. Labels are the
+/// [`LightpandaRejection::as_str`] tokens themselves (one source, with the
+/// challenge/shell labels deriving from [`HopRejection`]): a renamed token
+/// renames the exported label instead of silently dropping increments, and
+/// a new `LightpandaRejection` variant fails the exhaustive recorder match
+/// until it has a counter here.
 static LIGHTPANDA_REJECTED_ROWS: &[(&str, &AtomicU64)] = &[
-    ("landing_blocked", &LIGHTPANDA_REJECTED_LANDING_BLOCKED),
-    ("http_status", &LIGHTPANDA_REJECTED_HTTP_STATUS),
-    ("challenge", &LIGHTPANDA_REJECTED_CHALLENGE),
-    ("shell", &LIGHTPANDA_REJECTED_SHELL),
-    ("too_short", &LIGHTPANDA_REJECTED_TOO_SHORT),
+    (
+        LightpandaRejection::LandingBlocked.as_str(),
+        &LIGHTPANDA_REJECTED_LANDING_BLOCKED,
+    ),
+    (
+        LightpandaRejection::HttpStatus.as_str(),
+        &LIGHTPANDA_REJECTED_HTTP_STATUS,
+    ),
+    (
+        LightpandaRejection::Hop(HopRejection::Challenge).as_str(),
+        &LIGHTPANDA_REJECTED_CHALLENGE,
+    ),
+    (
+        LightpandaRejection::Hop(HopRejection::Shell).as_str(),
+        &LIGHTPANDA_REJECTED_SHELL,
+    ),
+    (
+        LightpandaRejection::TooShort.as_str(),
+        &LIGHTPANDA_REJECTED_TOO_SHORT,
+    ),
 ];
 
 /// Record one Lightpanda CDP attempt. Paired with exactly one terminal
@@ -678,12 +706,26 @@ pub fn record_lightpanda_error() {
     LIGHTPANDA_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Record a rendered Lightpanda page rejected by status or content. `reason`
-/// is one of the fixed tokens in [`LIGHTPANDA_REJECTED_ROWS`].
-pub fn record_lightpanda_rejected(reason: &str) {
-    if let Some((_, c)) = LIGHTPANDA_REJECTED_ROWS.iter().find(|(r, _)| *r == reason) {
-        c.fetch_add(1, Ordering::Relaxed);
-    }
+/// Record a rendered Lightpanda page rejected by status or content. The
+/// counter is chosen by the typed [`LightpandaRejection`], never by a
+/// string, so no caller can pass an unknown token and the match stays
+/// exhaustive when a variant is added.
+pub(crate) fn record_lightpanda_rejected(reason: LightpandaRejection) {
+    let counter = match reason {
+        LightpandaRejection::Hop(HopRejection::Challenge) => &LIGHTPANDA_REJECTED_CHALLENGE,
+        LightpandaRejection::Hop(HopRejection::Shell) => &LIGHTPANDA_REJECTED_SHELL,
+        LightpandaRejection::HttpStatus => &LIGHTPANDA_REJECTED_HTTP_STATUS,
+        LightpandaRejection::LandingBlocked => &LIGHTPANDA_REJECTED_LANDING_BLOCKED,
+        LightpandaRejection::TooShort => &LIGHTPANDA_REJECTED_TOO_SHORT,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a Lightpanda hop skipped because its derived budget was already
+/// exhausted — no attempt was made and no other terminal counter fires
+/// for this hop.
+pub(crate) fn record_lightpanda_skipped() {
+    LIGHTPANDA_SKIPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Times `recover_spa_content` ran its recovery passes on an extraction
@@ -819,6 +861,11 @@ pub fn render() -> String {
             name: "oxbrowser_lightpanda_errors_total",
             help: "Lightpanda attempts that failed before producing an acceptable page: connect, transport, CDP, navigation, timeout, missing HTML or body-cap failure.",
             value: LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed),
+        },
+        Counter {
+            name: "oxbrowser_lightpanda_skipped_total",
+            help: "Lightpanda hops skipped before any CDP contact because the budget derived from the remaining request time was exhausted (only the Chrome reserve remained). Validation skips (disabled endpoint, onion, SSRF refusal) are not counted here.",
+            value: LIGHTPANDA_SKIPPED_TOTAL.load(Ordering::Relaxed),
         },
         Counter {
             name: "oxbrowser_spa_recovery_attempts_total",
@@ -1063,6 +1110,7 @@ mod tests {
             "oxbrowser_lightpanda_attempts_total",
             "oxbrowser_lightpanda_accepted_total",
             "oxbrowser_lightpanda_errors_total",
+            "oxbrowser_lightpanda_skipped_total",
             "oxbrowser_read_extraction_rejected_total",
         ] {
             assert!(
@@ -1129,7 +1177,13 @@ mod tests {
             body.contains("# TYPE oxbrowser_lightpanda_rejected_total counter"),
             "missing TYPE line for oxbrowser_lightpanda_rejected_total: {body}"
         );
-        for label in ["http_status", "challenge", "shell", "too_short"] {
+        for label in [
+            "http_status",
+            "challenge",
+            "shell",
+            "too_short",
+            "landing_blocked",
+        ] {
             assert!(
                 body.lines().any(|l| l.starts_with(&format!(
                     "oxbrowser_lightpanda_rejected_total{{reason=\"{label}\"}}"

@@ -2289,6 +2289,236 @@ async fn onion_target_never_reaches_lightpanda() {
     );
 }
 
+/// Solver/provider failure + Lightpanda timeout: the Chrome hop must run
+/// exactly once, as it does for a Cloudflare error. Before the fix the
+/// `ProxyPool("solver failed: …")` shape matched neither Cloudflare arm,
+/// so a rejected/timed-out Lightpanda render ended the read in the direct
+/// solver error with Chrome never contacted.
+///
+/// RED evidence: removing the solver-failure Chrome fall-through in the
+/// `Err(e)` arm (or gating it on Lightpanda being disabled) leaves
+/// `out.method == "direct"` with the solver error and the Chrome capture
+/// never hit.
+#[tokio::test]
+#[serial_test::serial]
+async fn solver_failure_lightpanda_timeout_falls_through_to_chrome_once() {
+    use crate::metrics::{LIGHTPANDA_ATTEMPTS_TOTAL, LIGHTPANDA_ERRORS_TOTAL};
+
+    let lp = start_lightpanda_stub(LightpandaScript::Hang).await;
+    let (chrome, chrome_hit) = crate::wowa_auth::capture_one(CHROME_OK_WOWA_BODY).await;
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn CookieProvider> = Arc::new(FailingSolverProvider {
+        calls: Arc::clone(&provider_calls),
+    });
+    let attempts_before = LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed);
+    let errors_before = LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed);
+    let config = HttpConfig {
+        cookie_provider: Some(provider),
+        cookie_cache: Some(Arc::new(CookieCache::new(Duration::from_secs(60)))),
+        solver_negcache: Some(Arc::new(SolverNegCache::default())),
+        quality_check: false,
+        lightpanda_url: Some(lp.url.clone()),
+        lightpanda_timeout: Duration::from_millis(500),
+        chrome_render_url: Some(format!("{chrome}/api/v1/chrome/interact")),
+        render_cache: Some(Arc::new(RenderModeCache::new(Duration::from_secs(3600)))),
+        ..Default::default()
+    };
+    let http = HttpClient::with_chain(Arc::new(AlwaysCfBaseHandler), config);
+
+    let out = read_page_inner(
+        &http.with_authenticated(true),
+        &params(LIGHTPANDA_TEST_TARGET),
+        &[],
+    )
+    .await;
+
+    assert_eq!(
+        provider_calls.load(Ordering::SeqCst),
+        1,
+        "one challenged read = one solve"
+    );
+    assert_eq!(
+        lp.navigation_count(),
+        1,
+        "solver failure must make exactly one Lightpanda attempt"
+    );
+    assert_eq!(
+        out.method, "chrome",
+        "Lightpanda timeout after solver failure must fall through to Chrome; got {out:?}"
+    );
+    assert!(out.error.is_none(), "got error: {:?}", out.error);
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called after Lightpanda timeout")
+        .expect("capture");
+    assert_eq!(
+        LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
+        attempts_before + 1,
+        "exactly one Lightpanda attempt must be counted"
+    );
+    assert_eq!(
+        LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed),
+        errors_before + 1,
+        "the Lightpanda timeout is its terminal counter"
+    );
+}
+
+/// Tight outer deadline + stalling Lightpanda, driven through the PUBLIC
+/// deadline-wrapped entry (`read_page`, not `read_page_inner`): the hop's
+/// budget is derived from the remaining call time (reserving Chrome), so
+/// its own timeout fires first, its terminal counter records, and Chrome
+/// still answers inside the deadline.
+///
+/// RED evidence: reverting `lightpanda_budget` to the configured 10 s
+/// timeout lets the 2 s outer deadline cancel the pipeline mid-hop —
+/// `out` is the deadline error (`method = "direct"`), the Lightpanda
+/// error counter never increments, and Chrome is never called.
+#[tokio::test]
+#[serial_test::serial]
+async fn tight_deadline_stalling_lightpanda_still_reaches_chrome() {
+    use crate::metrics::{LIGHTPANDA_ATTEMPTS_TOTAL, LIGHTPANDA_ERRORS_TOTAL};
+
+    let lp = start_lightpanda_stub(LightpandaScript::Hang).await;
+    let (chrome, chrome_hit) = crate::wowa_auth::capture_one(CHROME_OK_WOWA_BODY).await;
+    let attempts_before = LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed);
+    let errors_before = LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed);
+    let mut config =
+        lightpanda_test_config(&lp.url, Some(format!("{chrome}/api/v1/chrome/interact")));
+    config.lightpanda_timeout = Duration::from_secs(10);
+
+    let http = js_shell_client(config);
+    let mut p = params(LIGHTPANDA_TEST_TARGET);
+    p.timeout = Some(2);
+    let out = read_page(&http.with_authenticated(true), &p, &[]).await;
+
+    assert_eq!(lp.navigation_count(), 1, "Lightpanda must be tried once");
+    assert_eq!(
+        out.method, "chrome",
+        "Chrome must answer inside the deadline; got {out:?}"
+    );
+    assert!(
+        out.error.is_none(),
+        "deadline must not cancel the pipeline mid-Lightpanda; got: {:?}",
+        out.error
+    );
+    assert!(
+        out.elapsed_ms < 2000,
+        "read must finish inside its 2s deadline; elapsed={}",
+        out.elapsed_ms
+    );
+    tokio::time::timeout(Duration::from_secs(3), chrome_hit)
+        .await
+        .expect("Chrome fallback was not called inside the deadline")
+        .expect("capture");
+    assert_eq!(
+        LIGHTPANDA_ATTEMPTS_TOTAL.load(Ordering::Relaxed),
+        attempts_before + 1,
+        "exactly one Lightpanda attempt must be counted"
+    );
+    assert_eq!(
+        LIGHTPANDA_ERRORS_TOTAL.load(Ordering::Relaxed),
+        errors_before + 1,
+        "the Lightpanda terminal (timeout) counter must fire before the outer deadline"
+    );
+}
+
+/// The budget derivation in isolation: no enclosing deadline keeps the
+/// configured timeout; an exhausted remainder skips; abundant time
+/// reserves Chrome's full budget; tight time splits the remainder.
+#[test]
+fn lightpanda_budget_reserves_chrome_and_skips_when_exhausted() {
+    assert_eq!(
+        lightpanda_budget(Duration::from_secs(10), None, true),
+        Some(Duration::from_secs(10)),
+        "no enclosing deadline: configured timeout stands"
+    );
+    assert_eq!(
+        lightpanda_budget(
+            Duration::from_secs(90),
+            Some(Duration::from_secs(100)),
+            true
+        ),
+        Some(Duration::from_secs(80)),
+        "abundant remainder reserves Chrome's full 20s budget"
+    );
+    assert_eq!(
+        lightpanda_budget(
+            Duration::from_secs(90),
+            Some(Duration::from_secs(100)),
+            false
+        ),
+        Some(Duration::from_secs(90)),
+        "no Chrome eligibility: nothing reserved"
+    );
+    assert_eq!(
+        lightpanda_budget(Duration::from_secs(10), Some(Duration::from_secs(2)), true),
+        Some(Duration::from_secs(1)),
+        "tight remainder splits between the hops"
+    );
+    assert_eq!(
+        lightpanda_budget(Duration::from_secs(10), Some(Duration::ZERO), true),
+        None,
+        "exhausted remainder skips the hop"
+    );
+    assert_eq!(
+        lightpanda_budget(Duration::ZERO, Some(Duration::from_secs(5)), false),
+        None,
+        "a zero derived budget skips the hop"
+    );
+}
+
+/// Every [`HopRejection`] variant has a Lightpanda counter row, and the
+/// typed recorder increments exactly that row. Serial + delta assertions:
+/// the shell row is touched only by this test, and the challenge row only
+/// by the other serial Lightpanda tests, so an exact +1 delta is immune
+/// to parallel tests.
+///
+/// RED evidence: mapping `Hop(Shell)` to the challenge counter in
+/// `record_lightpanda_rejected`, or removing a row from
+/// `LIGHTPANDA_REJECTED_ROWS` (rendered labels are derived from
+/// `LightpandaRejection::ALL`), leaves a delta at zero / a row missing.
+#[test]
+#[serial_test::serial]
+fn every_hop_rejection_variant_has_a_lightpanda_counter_row() {
+    use crate::metrics::{
+        LIGHTPANDA_REJECTED_CHALLENGE, LIGHTPANDA_REJECTED_SHELL, record_lightpanda_rejected,
+    };
+
+    for hop in HopRejection::ALL {
+        assert!(
+            LightpandaRejection::ALL.contains(&LightpandaRejection::from_hop(*hop)),
+            "ALL must cover HopRejection::{}",
+            hop.as_str()
+        );
+    }
+    let body = crate::metrics::render();
+    for reason in LightpandaRejection::ALL {
+        assert!(
+            body.lines().any(|line| line.starts_with(&format!(
+                "oxbrowser_lightpanda_rejected_total{{reason=\"{}\"}}",
+                reason.as_str()
+            ))),
+            "missing rendered Lightpanda rejection row for reason={}",
+            reason.as_str()
+        );
+    }
+
+    for hop in HopRejection::ALL {
+        let counter = match hop {
+            HopRejection::Challenge => &LIGHTPANDA_REJECTED_CHALLENGE,
+            HopRejection::Shell => &LIGHTPANDA_REJECTED_SHELL,
+        };
+        let before = counter.load(Ordering::Relaxed);
+        record_lightpanda_rejected(LightpandaRejection::from_hop(*hop));
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            before + 1,
+            "typed recorder must increment the {} row by exactly one",
+            hop.as_str()
+        );
+    }
+}
+
 // ─── False-positive precision fixtures (issue #265 fix round) ───────────────
 //
 // Each fixture drives the real direct-hop path (`read_page_inner` → extraction

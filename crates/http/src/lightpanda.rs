@@ -96,12 +96,31 @@ pub(crate) async fn render_html(
     }
 }
 
+/// One hop's budget and its absolute deadline. The landing check near the
+/// end of the sequence is bounded by what is LEFT of it, not a fresh one.
+struct HopBudget {
+    timeout: Duration,
+    deadline: std::time::Instant,
+}
+
+impl HopBudget {
+    fn remaining(&self) -> Duration {
+        self.deadline
+            .checked_duration_since(std::time::Instant::now())
+            .unwrap_or_default()
+    }
+}
+
 async fn render_html_inner(
     endpoint: &str,
     target_url: &str,
     timeout: Duration,
     max_body_bytes: u64,
 ) -> Result<String, LightpandaError> {
+    let budget = HopBudget {
+        timeout,
+        deadline: std::time::Instant::now() + timeout,
+    };
     let endpoint = normalise_endpoint(endpoint)?;
     // The JSON-RPC envelope and string escaping travel in the same WebSocket
     // message as the HTML. Keep a bounded allowance for that overhead; the
@@ -122,7 +141,7 @@ async fn render_html_inner(
     let mut cdp = CdpClient::new(ws);
     let mut cleanup = Cleanup::default();
     let result =
-        run_page_sequence(&mut cdp, &mut cleanup, target_url, timeout, max_body_bytes).await;
+        run_page_sequence(&mut cdp, &mut cleanup, target_url, max_body_bytes, budget).await;
     cleanup.run(&mut cdp).await;
     result
 }
@@ -294,8 +313,8 @@ async fn run_page_sequence(
     cdp: &mut CdpClient,
     cleanup: &mut Cleanup,
     target_url: &str,
-    timeout: Duration,
     max_body_bytes: u64,
+    budget: HopBudget,
 ) -> Result<String, LightpandaError> {
     let context = cdp
         .command("Target.createBrowserContext", json!({}), None)
@@ -344,7 +363,7 @@ async fn run_page_sequence(
 
     // Lightpanda declares this parameter as u32. Clamp rather than letting an
     // absurd operator timeout turn the wait command itself into InvalidParams.
-    let wait_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    let wait_ms = u32::try_from(budget.timeout.as_millis()).unwrap_or(u32::MAX);
     cdp.command(
         "LP.waitUntil",
         json!({
@@ -379,7 +398,12 @@ async fn run_page_sequence(
     // `validate_url` only ever saw the pre-navigation URL; Lightpanda follows
     // redirects and resolves DNS itself. Read where the main frame actually
     // landed and apply the same validation before any content is read, so a
-    // redirect to a private address cannot become the read result.
+    // redirect to a private address cannot become the read result. This is
+    // defence in depth only — the sidecar MUST run with isolated egress
+    // (see the `lightpanda_url` config docs), because subresources were
+    // already fetched by then. The check runs the async SSRF tier
+    // (`tokio::net::lookup_host`, never a synchronous `ToSocketAddrs` on
+    // the worker) bounded by the hop budget that remains.
     let frame_tree = cdp.command("Page.getFrameTree", json!({}), session).await?;
     let landing = frame_tree
         .pointer("/frameTree/frame/url")
@@ -387,9 +411,19 @@ async fn run_page_sequence(
         .ok_or_else(|| LightpandaError::Cdp {
             method: "Page.getFrameTree",
             message: "response missing main frame url".into(),
-        })?;
-    crate::middleware_ssrf::validate_url(landing)
-        .map_err(|e| LightpandaError::LandingBlocked(e.to_string()))?;
+        })?
+        .to_owned();
+    let remaining = budget.remaining();
+    if remaining.is_zero() {
+        return Err(LightpandaError::Timeout);
+    }
+    tokio::time::timeout(
+        remaining,
+        crate::middleware_ssrf::validate_url_async(&landing),
+    )
+    .await
+    .map_err(|_| LightpandaError::Timeout)?
+    .map_err(|e| LightpandaError::LandingBlocked(e.to_string()))?;
 
     let evaluated = cdp
         .command(

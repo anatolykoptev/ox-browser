@@ -91,6 +91,11 @@ chromium_timeout_secs = 30
 # disabled (the default; no behaviour change). Point at a separate
 # `lightpanda serve` CDP endpoint, normally ws://lightpanda:9222; an http(s)
 # service base URL is accepted and normalised to ws(s).
+# WARNING: the Lightpanda sidecar MUST run with isolated egress — its own
+# network, with private/reserved ranges rejected there (firewall or egress
+# proxy). ox-browser only re-checks the main-frame landing URL, after
+# Lightpanda has already followed redirects and fetched subresources; that
+# check is defence in depth, not the egress boundary.
 # lightpanda_url = ""
 # lightpanda_timeout_secs = 10
 
