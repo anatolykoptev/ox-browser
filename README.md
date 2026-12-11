@@ -68,6 +68,7 @@ See [`config.toml`](config.toml) for all options. Secrets are passed via environ
 |---------|---------|
 | `BYPARR_URL` | Byparr solver URL (e.g. `http://localhost:8191`) |
 | `GO_BROWSER_URL` | GoBrowser solver URL; also enables the Chrome-render escalation |
+| `LIGHTPANDA_URL` | Lightpanda CDP endpoint for the `/read` JS hop when `read.lightpanda_url` is unset; use the sidecar's IP literal (Lightpanda refuses a container-name `Host`) |
 | `PROXY_URL` | HTTP/HTTPS proxy URL |
 | `PROXY_DISABLED` | When set, every outbound proxy is disabled and fetches go direct |
 | `OX_PORT` | Listen port; overrides `config.toml` |
