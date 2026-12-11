@@ -220,14 +220,43 @@ pub fn build_http_config(config: &ServerConfig) -> HttpConfig {
         profile: config.http.profile(),
         retry: Some(config.retry.to_retry_config()),
         residential_proxy: config.proxy.residential_url.clone(),
-        lightpanda_url: non_blank(config.read.lightpanda_url.clone()),
+        lightpanda_url: lightpanda_url(
+            config.read.lightpanda_url.clone(),
+            std::env::var("LIGHTPANDA_URL").ok(),
+        ),
         lightpanda_timeout: Duration::from_secs(config.read.lightpanda_timeout_secs),
         ..Default::default()
     }
 }
 
+/// The Lightpanda endpoint: `read.lightpanda_url` from the config file, else the
+/// `LIGHTPANDA_URL` environment variable (a deployment sets its own sidecar
+/// address there, like `GO_BROWSER_URL`). Blank in both = the hop is off.
+fn lightpanda_url(configured: Option<String>, env: Option<String>) -> Option<String> {
+    non_blank(configured).or_else(|| non_blank(env))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lightpanda_url_prefers_the_config_file_then_the_environment() {
+        let ws = |s: &str| Some(s.to_string());
+        assert_eq!(
+            lightpanda_url(None, ws("ws://10.0.0.2:9222")),
+            ws("ws://10.0.0.2:9222")
+        );
+        assert_eq!(
+            lightpanda_url(ws(" "), ws("ws://10.0.0.2:9222")),
+            ws("ws://10.0.0.2:9222")
+        );
+        assert_eq!(
+            lightpanda_url(ws("ws://a:1"), ws("ws://b:2")),
+            ws("ws://a:1")
+        );
+        assert_eq!(lightpanda_url(None, ws("")), None);
+        assert_eq!(lightpanda_url(None, None), None);
+    }
+
     use super::*;
 
     /// All PROXY_DISABLED env assertions live in ONE test function to avoid
